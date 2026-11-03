@@ -1,14 +1,15 @@
 # GenerateStru
 
 面向锂离子固态电解质的结构生成与弛豫流程。给定一个基体结构和目标化学式，自动完成
-**元素取代、电荷补偿、间隙位点搜索、MatterSim 单点能筛选和批量弛豫**，并按能量输出候选结构。
+**元素取代、电荷补偿、间隙位点搜索、MLIP（默认 MatterSim）单点能筛选和批量弛豫**，并按能量输出候选结构。
 
-本 README 只介绍核心的两个脚本：
+核心入口是 `main/generate_stru.py`：只需要**目标化学式**和**base 材料**（CIF 或化学式），
+host/dopant/补偿元素会从组成变化自动推断，不需要 ID、CSV 或 profile。
 
 | 文件 | 作用 |
 | --- | --- |
-| `main/generate_stru.py` | 单目标引擎。处理一次完整的 host → dopant 取代，生成并排序候选。 |
-| `main/batch_generate.py` | 批量编排器。读取化学式清单，规划多阶段取代路径，逐个目标调用引擎，记录进度和汇总。 |
+| `main/generate_stru.py` | 单目标入口。给目标化学式 + base 材料即可生成并排序候选。 |
+| `main/batch_generate.py` | 可选的批量/多阶段工具；需要批量清单或 profile 时才使用，不是必需流程。 |
 
 `order_stru.py`、`summarize_results.py`、PPT 脚本等属于辅助工具，不在本文范围内。
 
@@ -17,37 +18,31 @@
 ## 1. 工作流概览
 
 ```text
-formula/*.csv（ID / 化学式 / base / 推荐化学式）
-        │
-        ▼
-batch_generate.py
-  ├─ 读取 profile（父体库、输出目录、默认参数）
-  ├─ 为每个目标选择 parent
-  ├─ 规划 1 个或多个 host → dopant 取代阶段
-  ├─ 按整条路径计算一次超胞倍数
-  └─ 逐阶段调用 generate_stru.py
+目标化学式 + base 材料（CIF 或化学式）
         │
         ▼
 generate_stru.py
-  ├─ 解析基体结构（本地 CIF 或 Materials Project）
+  ├─ 推断 base 化学式
+  ├─ 从 base→target 组成变化推断 host / dopant / 补偿元素
+  ├─ 解析基体结构（本地 CIF、basestru 或 Materials Project）
   ├─ 约化到 primitive / 保持给定胞
   ├─ 规划超胞，使目标组成可以整数化
-  ├─ 计算取代数、掺杂数和 Li 补偿数
+  ├─ 计算取代数、掺杂数和补偿数
   ├─ Wyckoff 分析 + 几何间隙位点搜索
   ├─ 生成候选构型（可断点续跑）
-  ├─ MatterSim 单点能筛选
+  ├─ MLIP 单点能筛选
   ├─ 前 N 名候选批量弛豫
   └─ 按弛豫能量排序，输出 CIF/CSV/JSON
         │
         ▼
-output/<project>/
-  ├─ <target formula>/      最终结构
-  ├─ _stages/               多阶段中间结构
-  ├─ progress.csv           任务状态
-  ├─ plan.csv               阶段规划
-  ├─ run.log                实时日志
-  └─ summary.log            逐目标汇总
+output/<target formula>/
+  ├─ best_structure.cif
+  ├─ ranking.csv
+  ├─ summary.json
+  └─ results.json
 ```
+
+需要一次跑很多目标或多阶段取代时，再用可选的 `batch_generate.py`。
 
 ---
 
@@ -91,8 +86,73 @@ export MATTERSIM_MODEL=/path/to/mattersim-v1.0.0-1M.pth
 python main/generate_stru.py ... --model /path/to/model.pth
 ```
 
-`models/` 不在 Git 中，部署到服务器时需要单独拷贝模型文件。`.pth` 通过 pickle
-加载，只应使用可信来源的权重。
+模型权重通过 Git LFS 跟踪（见 `.gitattributes`）。克隆前安装 Git LFS；
+如果 `git clone` 后没有自动拉取权重，执行 `git lfs pull`。`.pth` 仍通过
+pickle 加载，只应使用可信来源的权重。
+
+### 多 MLIP 后端
+
+一次任务只使用一个 MLIP，默认 `mattersim`。各后端的环境位置：
+
+```text
+.venv/        mattersim / chgnet / sevenn / grace / orb
+.venv-mace/   mace（e3nn==0.4.4，不能与 MatterSim 共用环境）
+```
+
+Orb 已合并进主 `.venv`；直接执行 `uv sync` 即可安装，不再需要 `.venv-orb`。
+
+`generate_stru.py`、`order_stru.py` 会在启动时按 `--mlip` 自动切换解释器；
+`batch_generate.py` 也会为每个子任务选择对应解释器。默认模型：
+
+```text
+--mlip mattersim  models/mattersim-v1.0.0-1M.pth（本地默认；5M 权重也可用）
+--mlip chgnet     CHGNet 0.3.0（models/chgnet_0.3.0_e29f68s314m37.pth.tar）
+--mlip sevenn     7net-0（包内置，MPtrj 训练）
+--mlip mace       MACE-MPA-0 medium（优先 models/mace-mpa-0-medium.model，否则首次使用下载）
+--mlip grace      GRACE-2L-OMAT-large-ft-AM（本地 .tar.gz 或首次使用下载）
+--mlip orb        Orb-v3-direct-20-omat（优先 models/orb-v3-direct-20-omat-20250404.ckpt）
+--mlip none       不做 ML 计算，只生成候选结构
+```
+
+#### MLIP 可用性实测
+
+2026-11-03 在 CPU 上实测。测试结构为
+`main/basestru/Li3InCl6.cif`（120 原子），只做单点能，
+用于确认模型能加载并推理；绝对能量不可跨模型比较，耗时包含首次加载。
+可用 `uv run main/test_mlips.py --device cpu` 复现。
+
+| 后端 | 环境 | 依赖版本 | 默认模型 | 主流程可用 | 单点能 (eV/atom) | 耗时 |
+|---|---|---|---|---|---|---|
+| `mattersim` | `.venv` | mattersim 1.1.2 / torch 2.6.0+cu118 | MatterSim 1M | 是 | -3.475240 | 9.24 s |
+| `chgnet` | `.venv` | chgnet 0.3.8 | CHGNet 0.3.0 | 是 | -3.837698 | 2.68 s |
+| `sevenn` | `.venv` | sevenn 0.13.0 | 7net-0 (MPtrj) | 是 | -3.468042 | 5.55 s |
+| `grace` | `.venv` | tensorpotential 0.6.2.1 | GRACE-2L-OMAT-large-ft-AM | 是 | -3.459017 | 22.39 s |
+| `mace` | `.venv-mace` | mace-torch 0.3.16 / torch 2.2.1+cu118 | MACE-MPA-0 medium | 是 | -3.458028 | 5.98 s |
+| `orb` | `.venv` | orb-models 0.5.5 / torch 2.6.0+cu118 | Orb-v3-direct-20-omat | 是 | -3.447702 | 23.35 s |
+
+#### MLIP CPU/GPU 测试
+
+```bash
+# CPU 冒烟测试
+uv run main/test_mlips.py --device cpu
+
+# GPU 测试（服务器上执行；--relax-steps 可选）
+uv run main/test_mlips.py --device cuda --relax-steps 2
+```
+
+默认测试 `main/basestru/Li3InCl6.cif`，结果写到 `output/testgpu/`：
+`summary.csv`、`summary.json`、每个后端的 JSON 和 `logs/<backend>.log`。
+
+说明：
+
+- `mace` 默认已切换为 MACE-MPA-0 medium；旧的 MACE-MP-0 small 权重仍在
+  `models/2023-12-10-mace-128-L0_energy_epoch-249.model`，但不再作为默认。
+- `grace` 首次加载包含 TensorFlow/XLA 初始化，明显慢于后续单点计算；
+  它由 TensorFlow 自动选择设备，`--device` 不会强制 GRACE 使用 CPU/GPU，
+  可查看测试结果中的 `tf_gpu_devices`。
+- `orb` 使用主 `.venv`；默认加载
+  `models/orb-v3-direct-20-omat-20250404.ckpt`，缺失时才尝试下载。
+- `mattersim` 的 5M 权重为 `models/mattersim-v1.0.0-5M.pth`，可用 `--model` 指定。
 
 ---
 
@@ -105,10 +165,11 @@ GenerateStru/
 ├── requirements.txt
 ├── formula/                 # 输入化学式清单（TSV 格式）
 ├── profiles/                # 项目配置（JSON）
-├── models/                  # MatterSim 权重（不进 Git）
+├── models/                  # MLIP 权重（Git LFS）
 ├── main/
 │   ├── generate_stru.py
 │   ├── generation_params.py # 用户参数统一定义
+│   ├── potentials.py        # MLIP 后端接口（MatterSim / MACE / CHGNet / SevenNet / GRACE / Orb）
 │   ├── batch_generate.py
 │   └── basestru/            # 本地基体 CIF
 └── output/                  # 结果
@@ -118,7 +179,10 @@ GenerateStru/
 
 ## 4. 输入格式
 
-### 4.1 化学式清单
+### 4.1 化学式清单（仅批量模式）
+
+> 单目标直接使用 `generate_stru.py --target-formula ... --base-structure ...`，
+> 不需要下面的 ID/TSV/profile。只有可选的 `batch_generate.py` 才读取化学式清单。
 
 文件扩展名可以是 `.csv`，但当前按 **Tab 分隔**读取，列名固定为：
 
@@ -197,6 +261,10 @@ exp_002	Li5.5PS4.5Cl1.5	LPSC
 2. `--basestru-dir`（默认 `main/basestru/`）中与 `--base-formula` 匹配的 CIF；
 3. Materials Project（需要 `MP_API_KEY`，且未被 `--no-mp` 禁止）。
 
+MP 结果先过滤为与目标化学式元素比例一致的条目，然后优先选择打星号的稳定相
+（`is_stable=True`），同一稳定性下按 `energy_above_hull` 从低到高排序。小分子等
+特殊体系暂未单独规定选择策略。
+
 本地基体匹配会忽略大小写、空格和部分格式差异。批量模式下还会查找：
 
 ```text
@@ -207,7 +275,7 @@ output_local/
 ```
 
 批量模式下，如果目标等于父体，任务会走 **base-only** 路径：直接复制已有 CIF 作为结果，
-不生成候选、不加载 MatterSim。
+不生成候选、不加载 MLIP。
 
 ---
 
@@ -215,7 +283,24 @@ output_local/
 
 以下命令均在项目根目录执行。
 
-### 5.1 查看批量规划，不运行
+### 5.1 单目标：目标化学式 + base 材料
+
+最简单的用法，不需要 ID、CSV、profile，也不需要显式写 host/dopant：
+
+```bash
+uv run main/generate_stru.py \
+  --target-formula Li2InCl5Br \
+  --base-structure main/basestru/Li3InCl6.cif
+```
+
+- base 化学式会自动从 `--base-structure` 的结构推断。
+- 省略 `--host` / `--dopant` 时，按 base→target 的组成变化自动推断；
+  上例会得到 `host=Cl`、`dopant=Br`、`compensating=Li`。
+- 也可以用 `--base-formula Li3InCl6` 代替 `--base-structure`，
+  由 `basestru/` 或 Materials Project 查找 base 结构。
+- 如果组成变化不唯一（多个元素同时增减），再显式传 `--host` / `--dopant`。
+
+### 5.2 查看批量规划，不运行
 
 ```bash
 uv run main/batch_generate.py --profile profiles/default.json --dry-run
@@ -223,13 +308,13 @@ uv run main/batch_generate.py --profile profiles/default.json --dry-run
 
 输出每个任务的父体、阶段数和阶段详情，并写出 `plan.csv`。`--list` 行为类似。
 
-### 5.2 跑全部任务
+### 5.3 跑全部任务
 
 ```bash
 uv run main/batch_generate.py --profile profiles/default.json
 ```
 
-### 5.3 只跑指定任务
+### 5.4 只跑指定任务
 
 ```bash
 uv run main/batch_generate.py \
@@ -239,7 +324,7 @@ uv run main/batch_generate.py \
 
 `--only` 接受 ID 或化学式。
 
-### 5.4 断点续跑
+### 5.5 断点续跑
 
 ```bash
 uv run main/batch_generate.py \
@@ -255,13 +340,20 @@ uv run main/batch_generate.py \
 只写 `plan.csv`，不写 `progress.csv`。`progress.csv` 现在按任务 ID 合并，
 `--only` 部分运行不会删除其他任务的历史记录。
 
-LPSC-exp 的续算使用项目 profile（输入为 Tab 分隔的 `formula/LPSC-exp.tsv`）：
+LPSC-exp 有两套 profile：
+
+- `profiles/lpsc.json`：复现旧运行（`adaptive_budget=false`、`min_formula_units=0`、`free-anion`）
+- `profiles/lpsc_latest.json`：使用当前默认策略（自适应预算、`min_formula_units=100`、`free-anion-prefer`）
 
 ```bash
+# 旧结果续算/复现
 uv run main/batch_generate.py --profile profiles/lpsc.json --resume
+
+# 用最新脚本重新计算
+uv run main/batch_generate.py --profile profiles/lpsc_latest.json --device cuda
 ```
 
-### 5.5 CPU 冒烟测试
+### 5.6 CPU 冒烟测试
 
 没有 GPU 时可以用一个小体系验证环境和 MatterSim 是否能跑通：
 
@@ -285,7 +377,7 @@ uv run main/generate_stru.py \
 运行成功时，最后会打印 `Summary`，并在 `/tmp/stru-cpu-smoke/` 下生成
 `best_structure.cif`、`ranking.csv`、`summary.json` 等文件。
 
-### 5.6 检查/同步基体
+### 5.7 检查/同步基体
 
 ```bash
 # 报告仍然缺少哪些基体，以及依赖它们的任务
@@ -397,9 +489,9 @@ parent → intermediate → ... → target
 
 ```text
 --n-candidates / --n-relax / --fmax / --relax-steps（由 6.4 的预算决定）
---relax-optimizer / --device
+--relax-optimizer / --mlip / --device
 --base-structure（如果已找到本地基体）
---model（如果 models/ 下存在默认模型）
+--model（显式指定，或使用各后端在 models/ 下的默认模型）
 --substitution-sampler random
 ```
 
@@ -453,7 +545,7 @@ done_resumed / skipped_resumed
 | 5 | 分析基体 primitive 的 Wyckoff 信息 |
 | 6 | 需要插入原子时，做几何间隙位点搜索 |
 | 7 | 生成候选构型，写入 `candidates/`，支持断点续跑 |
-| 8 | 用 MatterSim 做单点能筛选 |
+| 8 | 用 MLIP 后端做单点能筛选（默认 MatterSim） |
 | 9 | 取筛选能量最低的前 N 个候选做批量弛豫 |
 | 10 | 按弛豫能量排序，输出 `best_structure.cif`、`ranking.csv`、`summary.json` |
 
@@ -494,8 +586,10 @@ done_resumed / skipped_resumed
 - 需要插入补偿原子时，先做随机几何采样，再按 clearance 和位点间距筛选；
 - 每个候选都记录取代位点、插入位点、移除位点和 CIF 文件。
 
-### 7.5 MatterSim 筛选与弛豫
+### 7.5 MLIP 筛选与弛豫
 
+- 后端：`--mlip mattersim`（默认）/ `mace` / `chgnet` / `sevenn` / `grace` / `orb` / `none`（只生成结构）；
+- `mace` 自动使用 `.venv-mace`，其余后端（含 `orb`）使用 `.venv`；
 - 筛选：批量单点能，按 `--screen-batch-size` 分块，默认 8；
 - 弛豫：取筛选能量最低的 `--n-relax` 个候选，默认 `min(n_candidates, 20)`；
 - 优化器：`FIRE`（默认）或 `BFGS`；
@@ -512,7 +606,7 @@ done_resumed / skipped_resumed
 引擎用两个指纹判断缓存是否有效：
 
 - **候选指纹**：base/target、host/dopant、scaling、seed、候选数量等；
-- **ML 指纹**：候选指纹、模型身份、fmax、步数、优化器、弛豫批次等。
+- **ML 指纹**：候选指纹、MLIP 后端、模型身份、fmax、步数、优化器、弛豫批次等。
 
 指纹一致的候选、单点能和弛豫结果会被复用；修改了会影响的参数后，旧结果自动失效，
 不需要手工删除 `screening.csv` 或 `relaxed/`。
@@ -614,10 +708,12 @@ uv run main/generate_stru.py \
   --output output/manual/Li5.7PS4.7Cl1.3
 ```
 
-只生成结构、不做 MatterSim 计算：
+只生成结构、不做 MLIP 计算：
 
 ```bash
 uv run main/generate_stru.py ... --no-relax
+# 或显式选择关闭后端
+uv run main/generate_stru.py ... --mlip none
 ```
 
 ---

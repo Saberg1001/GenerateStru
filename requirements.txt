@@ -8,7 +8,7 @@
 # PyTorch CUDA 索引，uv 默认只在“第一个包含该包的索引”里找版本，会把
 # requests 锁到 PyTorch 索引里的旧版本，导致 pymatgen 解析失败。
 #
-# 以下为当前可运行环境（mattergen/.venv）中的实际版本。
+# 以下为当前可运行环境（项目 .venv）中的实际版本。
 # torch 使用 CUDA 11.8 轮子；如仅用 CPU，请删掉 +cu118 并改用
 # https://download.pytorch.org/whl/cpu 中的对应版本。
 --extra-index-url https://download.pytorch.org/whl/cu118
@@ -22,11 +22,21 @@ ase==3.25.0
 mp-api==0.43.0
 
 # MatterSim 势函数、单点筛选与批量弛豫
-torch==2.2.1+cu118
-torchvision==0.17.1+cu118
-torchaudio==2.2.1+cu118
+torch==2.6.0+cu118
+torchvision==0.21.0+cu118
+torchaudio==2.6.0+cu118
 torch-geometric==2.8.0.post1
 mattersim==1.1.2
+
+# 可选 MLIP 后端（MatterSim 仍是默认）
+# MACE 需要独立的 .venv-mace（e3nn 与 MatterSim 冲突），见 README。
+# GRACE/tensorpotential 由 pyproject.toml 管理；Linux 上若用 pip 安装会
+# 拉取 tensorflow[and-cuda]，无 GPU 时建议直接用 uv sync。
+setuptools<81
+chgnet==0.3.8
+sevenn==0.13.0
+orb-models==0.5.5
+tf-keras==2.20.1
 
 # 读取项目根目录 .env（MP_API_KEY）
 python-dotenv>=1.0,<2

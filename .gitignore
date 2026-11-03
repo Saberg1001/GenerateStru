@@ -1,6 +1,7 @@
 PPT/
-models/
 .venv/
+.venv-mace/
+.venv-orb/
 __pycache__/
 *.pyc
 .kilo/

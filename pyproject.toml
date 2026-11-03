@@ -8,17 +8,26 @@ dependencies = [
     "pymatgen==2024.10.29",
     "ase==3.25.0",
     "mp-api==0.43.0",
-    "torch==2.2.1+cu118",
-    "torchvision==0.17.1+cu118",
-    "torchaudio==2.2.1+cu118",
+    "torch==2.6.0+cu118",
+    "torchvision==0.21.0+cu118",
+    "torchaudio==2.6.0+cu118",
     "torch-geometric==2.8.0.post1",
     "mattersim==1.1.2",
     "python-pptx>=0.6.23",
     "python-dotenv>=1.0,<2",
+    "chgnet==0.3.8",
+    "setuptools<81",
+    "sevenn==0.13.0",
+    "tensorpotential==0.6.2.1",
+    "tf-keras==2.20.1",
+    "orb-models==0.5.5",
 ]
 
 [tool.uv]
 package = false
+# tensorpotential on Linux requests tensorflow[and-cuda]; this machine has no GPU,
+# so pin the CPU-compatible tensorflow package and avoid downloading CUDA 12 wheels.
+override-dependencies = ["tensorflow==2.20.0"]
 
 [[tool.uv.index]]
 name = "pytorch-cu118"

@@ -1,7 +1,6 @@
 import os
 import re
 import csv
-import gc
 import json
 import math
 import time
@@ -21,6 +20,28 @@ try:
     from generation_params import add_engine_arguments
 except ImportError:  # imported as main.generate_stru
     from main.generation_params import add_engine_arguments
+
+try:
+    from mlip_env import ensure_mlip_env
+except ImportError:  # imported as main.generate_stru
+    from main.mlip_env import ensure_mlip_env
+
+try:
+    from potentials import (
+        PotentialUnavailable as MattersimUnavailable,
+        create_potential,
+        make_step_tracked_relaxer,
+        model_identity,
+        resolve_device,
+    )
+except ImportError:  # imported as main.generate_stru
+    from main.potentials import (
+        PotentialUnavailable as MattersimUnavailable,
+        create_potential,
+        make_step_tracked_relaxer,
+        model_identity,
+        resolve_device,
+    )
 
 
 # ------------------------------------------------------------
@@ -333,6 +354,74 @@ def formula_dict(formula):
     }
 
 
+def infer_substitution_elements(
+    base_formula,
+    target_formula,
+    compensating_element="Li",
+    host=None,
+    dopant=None,
+):
+    """Infer host/dopant elements from the base and target compositions.
+
+    The compensating element is excluded from the host/dopant candidates,
+    because it may change in either direction (for example Li removal or
+    Li insertion).  Explicit ``host`` / ``dopant`` values take precedence;
+    missing values are inferred when the composition change is unambiguous.
+    """
+    base = formula_dict(base_formula)
+    target = formula_dict(target_formula)
+    elements = sorted(set(base) | set(target))
+    scale = max(
+        [1.0]
+        + [abs(value) for value in base.values()]
+        + [abs(value) for value in target.values()]
+    )
+    tolerance = 1e-8 * scale
+    delta = {
+        element: target.get(element, 0.0) - base.get(element, 0.0)
+        for element in elements
+    }
+
+    decreased = [
+        element for element in elements if delta[element] < -tolerance
+    ]
+    increased = [
+        element for element in elements if delta[element] > tolerance
+    ]
+
+    if compensating_element in decreased:
+        decreased.remove(compensating_element)
+    elif compensating_element in increased:
+        increased.remove(compensating_element)
+
+    inferred_host = host or (
+        decreased[0] if len(decreased) == 1 else None
+    )
+    inferred_dopant = dopant or (
+        increased[0] if len(increased) == 1 else None
+    )
+
+    if inferred_host is None:
+        raise ValueError(
+            "无法自动推断 --host：base→target 中减少的元素为 "
+            f"{decreased or '无'}；请显式指定 --host"
+        )
+    if inferred_dopant is None:
+        raise ValueError(
+            "无法自动推断 --dopant：base→target 中增加的元素为 "
+            f"{increased or '无'}；请显式指定 --dopant"
+        )
+    if len(
+        {inferred_host, inferred_dopant, compensating_element}
+    ) != 3:
+        raise ValueError(
+            "host / dopant / compensating-element 必须互不相同，推断得到 "
+            f"{inferred_host} / {inferred_dopant} / "
+            f"{compensating_element}"
+        )
+    return inferred_host, inferred_dopant
+
+
 def get_formula_units(structure, base_formula):
     """
     计算 structure 中包含多少个 base_formula 化学式单元。
@@ -370,27 +459,6 @@ def get_formula_units(structure, base_formula):
         )
 
     return round_count(ratios[0])
-
-
-def resolve_device(device="auto"):
-    """
-    将 'auto' 解析为实际可用设备（cuda / mps / cpu）。
-    """
-    if device and device != "auto":
-        return device
-
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            return "cuda"
-        mps = getattr(torch.backends, "mps", None)
-        if mps is not None and mps.is_available():
-            return "mps"
-    except Exception:
-        pass
-
-    return "cpu"
 
 
 # ------------------------------------------------------------
@@ -718,6 +786,7 @@ def search_material(mp_key, formula):
                 "material_id",
                 "formula_pretty",
                 "energy_above_hull",
+                "is_stable",
                 "structure",
                 "symmetry",
             ],
@@ -735,21 +804,26 @@ def search_material(mp_key, formula):
     if matched:
         docs = matched
 
-    # 优先选择 energy above hull 较低者（热力学更稳定）
+    # 固体材料默认优先「打星号」(is_stable)，再按 E_hull 从低到高。
+    # MP 的稳定条目通常 E_hull=0；显式排 stable 优先可以避免不同版本
+    # 对凸包阈值的细微差别改变选择结果。
     docs = sorted(
         docs,
         key=lambda x: (
+            0 if getattr(x, "is_stable", False) else 1,
             x.energy_above_hull
             if x.energy_above_hull is not None
-            else 999.0
+            else 999.0,
+            str(x.material_id),
         ),
     )
 
     print(f"[MP] 命中 {len(docs)} 个条目:")
     for d in docs[:5]:
+        stable = "stable" if getattr(d, "is_stable", False) else "metastable"
         print(
             f"     {d.material_id}  {d.formula_pretty}  "
-            f"E_hull={d.energy_above_hull}"
+            f"{stable}  E_hull={d.energy_above_hull}"
         )
 
     doc = docs[0]
@@ -758,6 +832,7 @@ def search_material(mp_key, formula):
     print(f"[MP] material_id = {doc.material_id}")
     print(f"[MP] formula     = {doc.formula_pretty}")
     print(f"[MP] nsites      = {len(structure)}")
+    print(f"[MP] stable      = {getattr(doc, 'is_stable', None)}")
     print(f"[MP] E_hull      = {doc.energy_above_hull}")
 
     return doc, structure
@@ -1484,255 +1559,20 @@ def add_interstitial_atoms(structure, element, selected_sites):
 
 
 # ------------------------------------------------------------
-# MatterSim 单点筛选与批量弛豫
+# MLIP 单点筛选与批量弛豫（后端见 potentials.py）
 # ------------------------------------------------------------
 
-class MattersimUnavailable(RuntimeError):
-    """
-    mattersim 不可用（未安装 / 权重无法加载）。
-
-    这是环境级错误而不是单个材料的数据错误：批处理遇到它应该直接中止，
-    而不是把它记成「某个材料失败」继续跑完。
-    """
-
-
-# mattersim 的预置模型名（这些会由 mattersim 自己下载并校验路径）
-PRESET_MODELS = {
-    "mattersim-v1.0.0-1m",
-    "mattersim-v1.0.0-1m.pth",
-    "mattersim-v1.0.0-5m",
-    "mattersim-v1.0.0-5m.pth",
-}
-
-
-def resolve_model_path(load_path):
-    """
-    校验 --model。
-
-    mattersim 通过 `torch.load`（pickle）读取 checkpoint，加载不可信文件
-    等价于执行其中的任意代码，因此这里只接受两种输入：
-    - mattersim 预置模型名（由 mattersim 自己下载）；
-    - 本地已存在的 `.pth` 文件，但会明确提示需要可信来源。
-    """
-    if not load_path:
-        return None
-
-    if Path(load_path).name.lower() in PRESET_MODELS:
-        return load_path
-
-    path = Path(load_path).expanduser()
-    if not path.is_file():
-        raise RuntimeError(
-            f"--model 指向的文件不存在或不是普通文件: {load_path}"
-        )
-
-    print(
-        "[MatterSim] 警告: --model 指向本地权重文件 "
-        f"{path}；mattersim 使用 torch.load（pickle）加载 checkpoint，"
-        "请确认该文件来自可信来源。"
-    )
-    return str(path)
-
-
+# 兼容旧调用：默认仍是 MatterSim；--mlip 可切换/关闭 MLIP。
 def build_mattersim_potential(device="auto", load_path=None):
-    """
-    加载 MatterSim Potential。
+    return create_potential("mattersim", device=device, model=load_path)
 
-    模型只加载一次，筛选（单点能）和弛豫共用同一个 potential，
-    与 mattergen 的 LSWO 流程一致。
 
-    load_path 取值：
-    - None / "mattersim-v1.0.0-1M"：默认 1M 预训练模型；
-    - "mattersim-v1.0.0-5M"：5M 预训练模型；
-    - 或者本地已存在的 `.pth` 路径（例如
-      ~/.local/mattersim/pretrained_models/mattersim-v1.0.0-1M.pth）。
-    """
-    try:
-        from mattersim.forcefield.potential import Potential
-    except ImportError as exc:
-        raise MattersimUnavailable(
-            "需要 mattersim 才能进行筛选/弛豫。请安装 mattersim，"
-            "或使用 --no-relax 只生成结构。"
-        ) from exc
-
-    load_path = resolve_model_path(load_path)
-    resolved_device = resolve_device(device)
-    print(
-        f"[MatterSim] device={resolved_device}, "
-        f"load_path={load_path or '默认预训练模型'}"
-    )
-
-    kwargs = {
-        "device": resolved_device,
-        "load_training_state": False,
-    }
-    if load_path:
-        kwargs["load_path"] = load_path
-
-    return Potential.from_checkpoint(**kwargs)
+def build_potential(mlip="mattersim", device="auto", load_path=None):
+    return create_potential(mlip, device=device, model=load_path)
 
 
 def screen_structures(potential, structures, batch_size=8):
-    """
-    批量单点能筛选：返回与 structures 等长的 (energy, energy_per_atom)。
-
-    按 batch_size 分块计算并及时释放中间对象，
-    避免大 candidate 集合把内存吃满。
-    """
-    from mattersim.datasets.utils.build import build_dataloader
-    from pymatgen.io.ase import AseAtomsAdaptor
-
-    if batch_size <= 0:
-        batch_size = len(structures) or 1
-
-    results = []
-
-    for start in range(0, len(structures), batch_size):
-        chunk = structures[start:start + batch_size]
-        atoms = [AseAtomsAdaptor.get_atoms(s) for s in chunk]
-
-        loader = build_dataloader(
-            atoms,
-            batch_size=len(atoms),
-            only_inference=True,
-        )
-        energies, _, _ = potential.predict_properties(loader)
-
-        for structure, energy in zip(chunk, energies):
-            energy = float(energy)
-            results.append((energy, energy / len(structure)))
-
-        del loader, atoms, energies
-        gc.collect()
-
-    return results
-
-
-def make_step_tracked_relaxer(
-    potential,
-    fmax,
-    steps,
-    relax_cell,
-    optimizer,
-    max_natoms_per_batch,
-    timeout=0.0,
-    progress_every=25,
-    label="",
-):
-    """
-    构造带「步数上限 / 收敛 / 耗时」统计的 BatchRelaxer。
-
-    BatchRelaxer 本身只负责把结构塞进批次里跑 FIRE/BFGS，
-    不暴露每个结构的步数和是否被截断；这里通过包装
-    insert/step_batch 补齐这些信息，用法与 mattergen
-    LSWO 流程里的 MatterSimRanker 相同。
-
-    另外补了两个保护：
-    - 单个结构原子数超过 max_natoms_per_batch 时直接报错
-      （否则 BatchRelaxer 会空转）；
-    - 达到 steps 或 timeout 的结构会从优化器列表中移除，
-      并在结果中标记为「未收敛」。
-    """
-    from mattersim.applications.batch_relax import BatchRelaxer
-
-    class StepTrackedBatchRelaxer(BatchRelaxer):
-        def __init__(self, *relaxer_args, **relaxer_kwargs):
-            super().__init__(*relaxer_args, **relaxer_kwargs)
-            self.max_steps = steps
-            self.max_seconds = timeout
-            self.progress_every = progress_every
-            self.batch_steps = 0
-            self.step_counts = {}
-            self.start_times = {}
-            self.elapsed_seconds = {}
-            self.converged_indices = set()
-            self.capped_indices = set()
-            self.timed_out_indices = set()
-
-        def insert(self, atoms):
-            super().insert(atoms)
-            index = int(atoms.info["structure_index"])
-            self.step_counts.setdefault(index, 0)
-            self.start_times.setdefault(index, time.monotonic())
-
-        def step_batch(self):
-            active_before = {
-                int(opt.atoms.info["structure_index"])
-                for opt in self.optimizer_instances
-            }
-
-            super().step_batch()
-            self.batch_steps += 1
-
-            now = time.monotonic()
-            for index in active_before:
-                self.step_counts[index] += 1
-
-            remaining = []
-            for optimizer_instance in self.optimizer_instances:
-                index = int(optimizer_instance.atoms.info["structure_index"])
-
-                timed_out = (
-                    self.max_seconds > 0
-                    and now - self.start_times[index] >= self.max_seconds
-                )
-                if timed_out:
-                    self.timed_out_indices.add(index)
-
-                if self.step_counts[index] >= self.max_steps or timed_out:
-                    self.capped_indices.add(index)
-                    self.elapsed_seconds[index] = now - self.start_times[index]
-                else:
-                    remaining.append(optimizer_instance)
-
-            remaining_indices = {
-                int(opt.atoms.info["structure_index"]) for opt in remaining
-            }
-            for index in active_before - remaining_indices:
-                if index in self.capped_indices or index in self.timed_out_indices:
-                    continue
-                self.converged_indices.add(index)
-                self.elapsed_seconds[index] = now - self.start_times[index]
-
-            self.optimizer_instances = remaining
-            self.is_active_instance = [True] * len(remaining)
-            self.finished = not remaining
-
-            if self.progress_every and self.step_counts:
-                done = len(self.converged_indices) + len(self.capped_indices)
-                if self.batch_steps % self.progress_every == 0:
-                    print(
-                        f"[MatterSim{' ' + label if label else ''}] "
-                        f"batch={self.batch_steps} "
-                        f"active={len(remaining)} done={done} "
-                        f"max_steps={max(self.step_counts.values())}",
-                        flush=True,
-                    )
-
-        def relax_atoms(self, atoms_list):
-            self.step_counts = {}
-            self.start_times = {}
-            self.elapsed_seconds = {}
-            self.converged_indices = set()
-            self.capped_indices = set()
-            self.timed_out_indices = set()
-            self.total_converged = 0
-            self.finished = False
-            self.batch_steps = 0
-            return super().relax(atoms_list)
-
-    relaxer = StepTrackedBatchRelaxer(
-        potential=potential,
-        optimizer=optimizer,
-        # 必须传字符串：mattersim 1.1.2 用 ase.constraints.Filter 做
-        # issubclass 校验，直接传 ase.filters.ExpCellFilter 会被拒绝
-        # （ValueError: Unsupported filter）。
-        filter="EXPCELLFILTER" if relax_cell else None,
-        fmax=fmax,
-        max_natoms_per_batch=max_natoms_per_batch,
-    )
-
-    return relaxer
+    return potential.screen(structures, batch_size=batch_size)
 
 
 def relax_structures(
@@ -1746,96 +1586,16 @@ def relax_structures(
     timeout=0.0,
     label="",
 ):
-    """
-    批量弛豫结构，返回与 structures 等长的结果字典列表：
-
-        {
-            "structure": Structure | None,
-            "relaxed": bool,
-            "converged": bool,
-            "energy": float | None,
-            "energy_per_atom": float | None,
-            "steps": int | None,
-            "seconds": float | None,
-            "error": str,
-        }
-    """
-    from pymatgen.io.ase import AseAtomsAdaptor
-
-    def failure(message):
-        return {
-            "structure": None,
-            "relaxed": False,
-            "converged": False,
-            "energy": None,
-            "energy_per_atom": None,
-            "steps": None,
-            "seconds": None,
-            "error": message,
-        }
-
-    oversized = [
-        i for i, structure in enumerate(structures)
-        if len(structure) > max_natoms_per_batch
-    ]
-    if oversized:
-        raise RuntimeError(
-            f"以下结构的原子数超过 --relax-natoms-per-batch="
-            f"{max_natoms_per_batch}: {oversized}，请调大该参数"
-        )
-
-    atoms_list = [AseAtomsAdaptor.get_atoms(s) for s in structures]
-    try:
-        # 构造 relaxer 也可能抛错（例如 mattersim 版本不接受某个 filter），
-        # 放在 try 内可以让该分块降级为「失败」而不是中止整个运行。
-        relaxer = make_step_tracked_relaxer(
-            potential=potential,
-            fmax=fmax,
-            steps=steps,
-            relax_cell=relax_cell,
-            optimizer=optimizer,
-            max_natoms_per_batch=max_natoms_per_batch,
-            timeout=timeout,
-            label=label,
-        )
-        trajectories = relaxer.relax_atoms(atoms_list)
-    except Exception as exc:
-        message = f"{type(exc).__name__}: {exc}"
-        print(f"[MatterSim] 批量弛豫失败: {message}")
-        return [failure(message) for _ in structures]
-
-    results = []
-    for index, structure in enumerate(structures):
-        try:
-            final_atoms = trajectories[index][-1]
-            relaxed_structure = AseAtomsAdaptor.get_structure(final_atoms)
-            energy = float(final_atoms.info["total_energy"])
-
-            if index in relaxer.timed_out_indices:
-                error = f"未在 {timeout:g} 秒内收敛"
-            elif index in relaxer.capped_indices:
-                error = f"未在 {steps} 步内收敛"
-            else:
-                error = ""
-
-            results.append(
-                {
-                    "structure": relaxed_structure,
-                    "relaxed": True,
-                    "converged": index in relaxer.converged_indices,
-                    "energy": energy,
-                    "energy_per_atom": energy / len(relaxed_structure),
-                    "steps": relaxer.step_counts.get(index),
-                    "seconds": relaxer.elapsed_seconds.get(index),
-                    "error": error,
-                }
-            )
-        except Exception as exc:
-            results.append(
-                failure(f"{type(exc).__name__}: {exc}")
-            )
-
-    return results
+    return potential.relax(
+        structures,
+        fmax=fmax,
+        steps=steps,
+        relax_cell=relax_cell,
+        optimizer=optimizer,
+        max_natoms_per_batch=max_natoms_per_batch,
+        timeout=timeout,
+        label=label,
+    )
 
 
 # ------------------------------------------------------------
@@ -1920,26 +1680,6 @@ def run_fingerprint(args, scaling, numbers, base_identity=""):
     return digest.hexdigest()[:16]
 
 
-def model_identity(load_path):
-    """
-    模型指纹用的身份串。
-
-    - 预置模型名：直接用名字（版本写在名字里，天然稳定）；
-    - 本地 .pth：用「路径 + 大小 + mtime」，这样同一个路径下的权重
-      被替换（重新下载/换权重）后 ML 指纹会自动失效，不会复用旧能量。
-    """
-    if not load_path:
-        return "default"
-    if Path(load_path).name.lower() in PRESET_MODELS:
-        return str(load_path)
-    path = Path(load_path).expanduser()
-    try:
-        stat = path.stat()
-    except OSError:
-        return str(path)
-    return f"{path}:{stat.st_size}:{stat.st_mtime_ns}"
-
-
 def ml_fingerprint(args, candidate_fingerprint):
     """
     筛选/弛豫结果的指纹。
@@ -1960,6 +1700,9 @@ def ml_fingerprint(args, candidate_fingerprint):
         "relax_timeout": args.relax_timeout,
         "ml_format_version": ML_FORMAT_VERSION,
     }
+    mlip = getattr(args, "mlip", "mattersim")
+    if mlip != "mattersim":
+        payload["mlip"] = mlip
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode("utf-8")
     )
@@ -2390,7 +2133,7 @@ def write_relaxation(record, index, relaxed_dir, fingerprint):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="材料掺杂 + 间隙位点搜索 + MatterSim 弛豫",
+        description="材料掺杂 + 间隙位点搜索 + MLIP（默认 MatterSim）弛豫",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     # Parameter fields, types, choices, defaults and help come from the shared
@@ -2419,19 +2162,15 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    ensure_mlip_env(args.mlip)
 
     if args.n_candidates <= 0:
         raise ValueError("--n-candidates 必须为正整数")
 
-    # host / dopant / compensating-element 必须是三个不同元素：
-    # 若 dopant 与补偿元素相同，「替换 + 插入」会让最终元素量翻倍，
-    # 而按目标式推导的数量与偏差报告都无法表达这种重叠语义。
-    if len(
-        {args.host, args.dopant, args.compensating_element}
-    ) != 3:
-        raise ValueError(
-            "host / dopant / compensating-element 必须互不相同，收到 "
-            f"{args.host} / {args.dopant} / {args.compensating_element}"
+    if not args.base_formula and not args.base_structure:
+        parser.error(
+            "请提供 base 材料：--base-formula（化学式）"
+            "或 --base-structure（CIF 文件）"
         )
 
     random.seed(args.seed)
@@ -2460,6 +2199,40 @@ def main():
         base_file,
         mp_doc,
     ) = resolve_base_structure(args)
+
+    if args.base_formula is None:
+        args.base_formula = base_structure.composition.reduced_formula
+        print(f"[BaseStru] 从 base 结构推断化学式: {args.base_formula}")
+
+    if args.host is None or args.dopant is None:
+        args.host, args.dopant = infer_substitution_elements(
+            args.base_formula,
+            args.target_formula,
+            compensating_element=args.compensating_element,
+            host=args.host,
+            dopant=args.dopant,
+        )
+        print(
+            f"[Substitution] 自动推断 host={args.host} "
+            f"dopant={args.dopant} "
+            f"compensating={args.compensating_element}"
+        )
+
+    if len(
+        {args.host, args.dopant, args.compensating_element}
+    ) != 3:
+        raise ValueError(
+            "host / dopant / compensating-element 必须互不相同，收到 "
+            f"{args.host} / {args.dopant} / {args.compensating_element}"
+        )
+
+    run_config.update(
+        {
+            "base_formula": args.base_formula,
+            "host": args.host,
+            "dopant": args.dopant,
+        }
+    )
 
     # 本地读取的结构同样要校验组成与 base_formula 一致
     if base_source != "mp":
@@ -2908,14 +2681,15 @@ def main():
     relaxations = {}
 
     # --------------------------------------------------------
-    # Step 8: MatterSim 单点能筛选（第一阶段漏斗）
+    # Step 8: MLIP 单点能筛选（第一阶段漏斗）
     # --------------------------------------------------------
 
-    # MatterSim 模型按需加载：如果全部结果都能从 checkpoint 复用，
+    # 后端按需加载：如果全部结果都能从 checkpoint 复用，
     # 就完全不需要加载权重。
     potential = None
+    use_ml = bool(args.relax and args.mlip != "none")
 
-    if args.relax:
+    if use_ml:
         screening = load_screening(screening_file, ml_fp)
         pending = [index for index in all_ids if index not in screening]
 
@@ -2925,7 +2699,8 @@ def main():
                 f"（断点续跑）"
             )
         else:
-            potential = build_mattersim_potential(
+            potential = build_potential(
+                args.mlip,
                 device=args.device,
                 load_path=args.model,
             )
@@ -2969,7 +2744,8 @@ def main():
                     flush=True,
                 )
     else:
-        print("[Screen] --no-relax：跳过 MatterSim 筛选与弛豫")
+        reason = "--mlip none" if args.mlip == "none" else "--no-relax"
+        print(f"[Screen] {reason}：跳过 MLIP 筛选与弛豫")
 
     # --------------------------------------------------------
     # Step 9: 取筛选能量最低的前 N 个候选做批量弛豫（第二阶段漏斗）
@@ -2985,7 +2761,7 @@ def main():
         index: rank for rank, index in enumerate(initial_order, start=1)
     }
 
-    if args.relax:
+    if use_ml:
         n_relax = (
             args.n_relax
             if args.n_relax is not None
@@ -3004,7 +2780,8 @@ def main():
         chunk_size = max(1, args.relax_chunk_size)
 
         if pending and potential is None:
-            potential = build_mattersim_potential(
+            potential = build_potential(
+                args.mlip,
                 device=args.device,
                 load_path=args.model,
             )
@@ -3081,7 +2858,7 @@ def main():
         converged or usable,
         key=lambda index: relaxations[index]["energy_per_atom"],
     )
-    if not final_order and args.relax:
+    if not final_order and use_ml:
         print(
             "[Rank] 没有可用的弛豫能量（可能全部未收敛或失败），"
             "按单点筛选顺序输出"
@@ -3177,7 +2954,9 @@ def main():
         "ml_fingerprint": ml_fp,
         "candidate_count": len(all_ids),
         "screened_count": len(screening),
-        "mattersim_enabled": bool(args.relax),
+        "mlip": args.mlip,
+        "mlip_enabled": use_ml,
+        "mattersim_enabled": bool(use_ml and args.mlip == "mattersim"),
         "selected_for_relaxation": len(selected),
         "relaxed_count": len(relaxations),
         "converged_count": len(converged),

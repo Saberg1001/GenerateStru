@@ -80,9 +80,14 @@ try:
 except ImportError:  # 直接以脚本方式运行：python main/order_stru.py
     import generate_stru as _shared
 
+try:
+    from mlip_env import ensure_mlip_env
+except ImportError:  # imported as main.order_stru
+    from main.mlip_env import ensure_mlip_env
+
 MattersimUnavailable = _shared.MattersimUnavailable
 best_diagonal_scaling = _shared.best_diagonal_scaling
-build_mattersim_potential = _shared.build_mattersim_potential
+build_potential = _shared.build_potential
 load_relaxations = _shared.load_relaxations
 load_screening = _shared.load_screening
 ml_fingerprint = _shared.ml_fingerprint
@@ -1833,8 +1838,10 @@ def run_mattersim_funnel(
     relaxations: dict[int, dict] = {}
     selected: list[int] = []
 
-    if not args.rank:
-        print(f"[{material_id}] --no-rank：只做无序→有序，跳过筛选与弛豫")
+    mlip = getattr(args, "mlip", "mattersim")
+    if not args.rank or mlip == "none":
+        reason = "--mlip none" if mlip == "none" else "--no-rank"
+        print(f"[{material_id}] {reason}：只做无序→有序，跳过筛选与弛豫")
         return screening, relaxations, all_ids, all_ids, potential
 
     # ---- 单点能筛选 ----
@@ -1848,7 +1855,8 @@ def run_mattersim_funnel(
         )
     else:
         if potential is None:
-            potential = build_mattersim_potential(
+            potential = build_potential(
+                getattr(args, "mlip", "mattersim"),
                 device=args.device,
                 load_path=args.model,
             )
@@ -1898,7 +1906,8 @@ def run_mattersim_funnel(
     chunk_size = max(1, args.relax_chunk_size)
 
     if pending and potential is None:
-        potential = build_mattersim_potential(
+        potential = build_potential(
+            getattr(args, "mlip", "mattersim"),
             device=args.device,
             load_path=args.model,
         )
@@ -2112,7 +2121,7 @@ def ordered_output_path(output_dir: Path, material_id: str, index: int) -> Path:
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="无序 → 有序 结构搜索 + MatterSim 筛选/弛豫",
+        description="无序 → 有序 结构搜索 + MLIP（默认 MatterSim）筛选/弛豫",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -2255,12 +2264,12 @@ def build_parser():
     )
     candidate_group.add_argument("--seed", type=int, default=17)
 
-    rank_group = parser.add_argument_group("阶段 B：MatterSim 筛选/弛豫")
+    rank_group = parser.add_argument_group("阶段 B：MLIP 筛选/弛豫")
     rank_group.add_argument(
         "--rank",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="是否做 MatterSim 筛选与弛豫（--no-rank 只做有序化）",
+        help="是否做 MLIP 筛选与弛豫（--no-rank 只做有序化）",
     )
     rank_group.add_argument(
         "--n-relax",
@@ -2297,11 +2306,22 @@ def build_parser():
         help="单个结构弛豫的墙钟时间上限（秒），0 表示不限制",
     )
     rank_group.add_argument(
+        "--mlip",
+        choices=(
+            "mattersim", "mace", "chgnet", "sevenn", "grace", "orb", "none"
+        ),
+        default="mattersim",
+        help=(
+            "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
+            "none 只做有序化。MACE/Orb 会自动使用各自环境"
+        ),
+    )
+    rank_group.add_argument(
         "--model",
         default=None,
         help=(
-            "MatterSim 模型：mattersim-v1.0.0-1M / -5M 或本地 .pth 路径。"
-            "注意 .pth 通过 pickle 加载，必须来自可信来源"
+            "模型名或权重路径；默认 MatterSim 用预训练 1M，"
+            "其他后端用各自默认值"
         ),
     )
     rank_group.add_argument(
@@ -2383,6 +2403,7 @@ def select_input_files(input_path: Path) -> list[Path]:
 
 def main() -> int:
     args = build_parser().parse_args()
+    ensure_mlip_env(args.mlip)
     validate_args(args)
 
     random.seed(args.seed)
@@ -2559,6 +2580,8 @@ def main() -> int:
             write_summary_all(output_root, summary_rows)
             continue
 
+        mlip = getattr(args, "mlip", "mattersim")
+        rank_enabled = bool(args.rank and mlip != "none")
         relaxed_dir = output_dir / "relaxed"
         initial_ranks = {
             index: rank for rank, index in enumerate(initial_order, start=1)
@@ -2588,7 +2611,7 @@ def main() -> int:
         write_cif_atomic(best_structure, best_file)
 
         keep_paths = [str(best_file)]
-        if args.keep_top > 0 and args.rank:
+        if args.keep_top > 0 and rank_enabled:
             for rank, index in enumerate(final_order[1:args.keep_top], start=1):
                 structure = relaxations.get(index, {}).get("structure")
                 if structure is None:
@@ -2599,7 +2622,7 @@ def main() -> int:
                 write_cif_atomic(structure, path_out)
                 keep_paths.append(str(path_out))
 
-        if args.rank:
+        if rank_enabled:
             rows = []
             for index in initial_order:
                 screen = screening.get(index, {})
@@ -2650,7 +2673,9 @@ def main() -> int:
             ),
             "ordered_candidate_count": len(candidates),
             "ordering_fingerprint": ordering_fp,
-            "mattersim_enabled": bool(args.rank),
+            "mlip": mlip,
+            "mlip_enabled": rank_enabled,
+            "mattersim_enabled": bool(rank_enabled and mlip == "mattersim"),
             "screened_count": len(screening),
             "relaxed_count": len(relaxations),
             "converged_count": sum(

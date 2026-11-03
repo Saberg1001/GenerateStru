@@ -128,6 +128,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+try:
+    from mlip_env import resolve_mlip_python
+except ImportError:  # imported as main.batch_generate
+    from main.mlip_env import resolve_mlip_python
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 GENERATE = SCRIPT_DIR / "generate_stru.py"
@@ -148,6 +153,7 @@ N_RELAX = 10
 FMAX = 0.05
 RELAX_STEPS = 1000
 RELAX_OPTIMIZER = "FIRE"
+MLIP = "mattersim"
 DEVICE = "auto"
 S_HALOGEN_FILTER = "free-anion-prefer"
 
@@ -1033,7 +1039,7 @@ def build_command(
     n_relax = 1 if base_only else budget["n_relax"]
 
     command = [
-        sys.executable,
+        resolve_mlip_python(args.mlip, default=sys.executable),
         str(GENERATE),
         "--base-formula",
         stage.base_formula,
@@ -1057,13 +1063,19 @@ def build_command(
         str(budget["relax_steps"]),
         "--relax-optimizer",
         args.relax_optimizer,
+        "--mlip",
+        args.mlip,
         "--device",
         args.device,
     ]
     if base_path is not None:
         command += ["--base-structure", str(base_path)]
-    if MODEL_PATH.is_file():
-        command += ["--model", str(MODEL_PATH)]
+
+    model = getattr(args, "model", None) or os.environ.get("MLIP_MODEL")
+    if not model and args.mlip == "mattersim" and MODEL_PATH.is_file():
+        model = str(MODEL_PATH)
+    if model:
+        command += ["--model", str(model)]
     if (
         stage_index == 0
         and not base_only
@@ -1438,6 +1450,8 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
         "host_site_filter",
         "s_halogen_filter",
         "relax_optimizer",
+        "mlip",
+        "model",
         "device",
         "max_supercell_atoms",
         "min_formula_units",
@@ -1602,6 +1616,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--relax-optimizer",
         default=RELAX_OPTIMIZER,
         choices=["FIRE", "BFGS"],
+    )
+    parser.add_argument(
+        "--mlip",
+        default=MLIP,
+        choices=[
+            "mattersim", "mace", "chgnet", "sevenn", "grace", "orb", "none"
+        ],
+        help=(
+            "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
+            "none 只生成结构。MACE/Orb 会自动使用各自环境"
+        ),
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "模型名或权重路径；默认 MatterSim 用 MATTERSIM_MODEL "
+            "或 models/mattersim-v1.0.0-1M.pth，其他后端用各自默认值"
+        ),
     )
     parser.add_argument("--device", default=DEVICE)
     parser.add_argument(
@@ -1920,7 +1953,7 @@ def main() -> int:
         "settings:    "
         f"n_candidates={args.n_candidates} n_relax={args.n_relax} "
         f"fmax={args.fmax} relax_steps={args.relax_steps} "
-        f"optimizer={args.relax_optimizer} device={args.device} "
+        f"optimizer={args.relax_optimizer} mlip={args.mlip} device={args.device} "
         f"adaptive_budget={'on' if args.adaptive_budget else 'off'}"
     )
     logger.log(f"log:         {log_path}")

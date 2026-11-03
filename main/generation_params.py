@@ -29,17 +29,17 @@ _CLI_DESTS = {
     "host_element": "host",
     "dopant_element": "dopant",
 }
-_REQUIRED_FIELDS = ("base_formula", "target_formula", "host_element", "dopant_element")
+_REQUIRED_FIELDS = ("target_formula",)
 
 
 class GenerationParams(BaseModel):
     """All user-facing parameters for one structure-generation target."""
 
-    base_formula: str = Field(
-        ...,
+    base_formula: Optional[str] = Field(
+        None,
         min_length=1,
         max_length=120,
-        description="基础材料化学式，例如 Li6PS5Cl",
+        description="基础材料化学式；省略时可由 --base-structure 自动推断",
     )
     target_formula: str = Field(
         ...,
@@ -47,13 +47,13 @@ class GenerationParams(BaseModel):
         max_length=120,
         description="目标材料化学式，例如 Li5.5PS4.5Cl1.5",
     )
-    host_element: str = Field(
-        ...,
-        description="被掺杂/被替换元素，例如 S",
+    host_element: Optional[str] = Field(
+        None,
+        description="被替换元素；省略时从 base/target 组成自动推断",
     )
-    dopant_element: str = Field(
-        ...,
-        description="掺杂元素，例如 Cl",
+    dopant_element: Optional[str] = Field(
+        None,
+        description="掺杂元素；省略时从 base/target 组成自动推断",
     )
     compensating_element: str = Field(
         "Li",
@@ -172,7 +172,16 @@ class GenerationParams(BaseModel):
         description="输出目录；调用方可以覆盖为任务目录",
     )
 
-    relax: bool = Field(True, description="是否执行 MatterSim 筛选与弛豫")
+    relax: bool = Field(True, description="是否执行 MLIP 筛选与弛豫")
+    mlip: Literal[
+        "mattersim", "mace", "chgnet", "sevenn", "grace", "orb", "none"
+    ] = Field(
+        "mattersim",
+        description=(
+            "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
+            "none 只生成结构"
+        ),
+    )
     relax_cell: bool = Field(True, description="弛豫时是否优化晶胞")
     fmax: float = Field(
         0.05,
@@ -221,7 +230,12 @@ class GenerationParams(BaseModel):
     )
     model: Optional[str] = Field(
         None,
-        description="势函数预置名或 models/ 下的 .pth 路径",
+        description=(
+            "MLIP 模型名或权重路径；各后端默认值不同"
+            "（MatterSim .pth、CHGNet 预训练名、SevenNet 7net-0、"
+            "MACE MPA-0/模型文件、GRACE 模型名或 SavedModel 目录、"
+            "Orb .ckpt）"
+        ),
     )
     device: Literal["auto", "cpu", "cuda", "mps"] = Field(
         "auto",
@@ -230,7 +244,9 @@ class GenerationParams(BaseModel):
 
     @field_validator("base_formula", "target_formula")
     @classmethod
-    def _validate_formula(cls, value: str) -> str:
+    def _validate_formula(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
         value = value.strip()
         if not value or not _FORMULA_RE.fullmatch(value):
             raise ValueError("化学式只能包含元素、数字、小数点和括号")
@@ -244,7 +260,9 @@ class GenerationParams(BaseModel):
 
     @field_validator("host_element", "dopant_element", "compensating_element")
     @classmethod
-    def _validate_element(cls, value: str) -> str:
+    def _validate_element(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
         value = value.strip()
         if not _ELEMENT_RE.fullmatch(value):
             raise ValueError(f"无效元素符号: {value}")
@@ -292,16 +310,17 @@ class GenerationParams(BaseModel):
 
     @model_validator(mode="after")
     def _validate_combination(self) -> "GenerationParams":
-        elements = {
-            self.host_element,
-            self.dopant_element,
-            self.compensating_element,
-        }
-        if len(elements) != 3:
-            raise ValueError(
-                "host_element / dopant_element / compensating_element "
-                "必须互不相同"
-            )
+        if self.host_element and self.dopant_element:
+            elements = {
+                self.host_element,
+                self.dopant_element,
+                self.compensating_element,
+            }
+            if len(elements) != 3:
+                raise ValueError(
+                    "host_element / dopant_element / compensating_element "
+                    "必须互不相同"
+                )
         if self.n_relax > self.n_candidates:
             raise ValueError("n_relax 不能大于 n_candidates")
         if self.supercell_multiplier is not None and self.scaling != "auto":
