@@ -2,70 +2,58 @@
 # -*- coding: utf-8 -*-
 
 """
-Batch structure generation driven by a formula list (CSV/TSV).
+由化学式清单驱动的批量结构生成。
 
-Two-script layout
------------------
-generate_stru.py
-    Single-target engine.  Given one base structure/formula, a target formula,
-    one host -> dopant substitution and its numeric parameters (supercell,
-    sampling, screening, relaxation), it generates and ranks candidates.
-
-batch_generate.py (this file)
-    Orchestrator.  It reads the formula list, plans one or more substitution
-    stages per target, expands the cell once for the whole path, calls the
-    engine for every stage, and records progress/results.
-
-A generic JSON profile (profiles/default.json) supplies run defaults; a
-project can override it or pass the same fields on the CLI. GPU, local bases
-and output roots are profile/CLI settings, not separate scripts.
-
-What it does
+两个脚本的分工
 ------------
-1. Reads the formula list (ID, 化学式, base[, 推荐化学式]).
-2. Plans one or more single-substitution stages for every target:
-   parent -> intermediate -> ... -> target.
-   Each stage is a valid host -> dopant substitution with Li as the
-   charge-compensating element.
+generate_stru.py
+    单目标引擎。给定一个基体结构/化学式、目标化学式、一次 host -> dopant
+    取代及其数值参数（超胞、采样、筛选、弛豫），生成并排序候选结构。
 
-   The supercell is expanded ONCE per target: the volume multiplier is the
-   LCM of every stage's denominator (computed from the whole substitution
-   path), multiplied up so the cell holds at least --min-formula-units
-   (default 100) formula units. It is applied on stage 1 via
-   --supercell-multiplier. Later stages keep that exact cell with
-   --scaling 1,1,1 --keep-cell, so the intermediate and final compositions
-   are integral at every step. Targets whose required cell exceeds
-   --max-supercell-atoms are rejected at planning time.
-3. Calls generate_stru.py for every stage with:
-       --n-candidates / --n-relax / --relax-steps adapted per stage
-       --fmax 0.05 --relax-optimizer FIRE --device auto
-   By default the per-stage budget is adapted from the stage position and
-   supercell size: small/early stages screen wider and relax more candidates;
-   large/late stages relax fewer candidates with more steps.  Explicit
-   --n-candidates / --n-relax / --relax-steps values are kept as given.
-   The final stage is written to <output-root>/<target formula>/.
-   Intermediate stages are written under <output-root>/_stages/.
-4. Writes a real-time log and a machine-readable progress.csv.
-5. Prints and saves a per-target summary at the end of every run
-   (candidates / screened / relaxed / converged / best energy), to
-   <output-root>/summary.log (plus main/print-out-summary.log).
+batch_generate.py（本文件）
+    编排器。读取化学式清单，为每个目标规划一个或多个取代阶段，整条路径只扩胞
+    一次，逐阶段调用引擎，并记录进度和结果。
 
-The log is intentionally built from the same lines that generate_stru.py
-prints (and that are visible in main/print-out):
-    [BaseStru]       base structure source
-    [Stoichiometry]  actual substitution / composition
-    [Candidates]     number of generated unique candidates
-    [Screen]         single-point progress (done/total)
-    [Relax]          selected candidates, per-candidate convergence,
-                     relaxation batch progress
-    summary.json     final counts and best energy (read after each stage)
+通用 JSON profile（profiles/default.json）提供运行默认值；项目可覆盖或直接
+在命令行传入相同字段。GPU、本地基体、输出根目录都是 profile/CLI 设置，
+不是独立脚本。
 
-Profiles
+主要流程
 --------
-profiles/default.json is a generic profile: input TSV, output root, and run
-defaults.  The built-in parent libraries cover the standard material families.
-A project-specific profile can add label / parent_library / known_bases /
-require_local_base without changing this script:
+1. 读取化学式清单（ID、化学式、base[, 推荐化学式]）。
+2. 为每个目标规划一个或多个单取代阶段：
+   parent -> intermediate -> ... -> target。
+   每个阶段都是一次合法的 host -> dopant 取代，Li 作为电荷补偿元素。
+   超胞每个目标只扩一次：体积倍数是所有阶段分母的最小公倍数，再放大到
+   至少 --min-formula-units（默认 100）个 f.u.，通过 stage 1 的
+   --supercell-multiplier 应用。后续阶段用 --scaling 1,1,1 --keep-cell
+   保持同一胞，保证每一步组成都是整数。所需胞超过 --max-supercell-atoms
+   的目标会在规划阶段被拒绝。
+3. 逐阶段调用 generate_stru.py，并使用逐阶段自适应的
+   --n-candidates / --n-relax / --relax-steps；默认参数为
+   --fmax 0.05 --relax-optimizer FIRE --device auto。
+   小/早期阶段筛选更宽、弛豫更多；大/后期阶段弛豫更少但步数更多。
+   显式传入的 --n-candidates / --n-relax / --relax-steps 保持不变。
+   最终阶段写入 <output-root>/<target formula>/，中间阶段写入
+   <output-root>/_stages/。
+4. 写实时日志和机器可读的 progress.csv。
+5. 每次运行结束打印并保存逐目标汇总（candidates / screened / relaxed /
+   converged / best energy），写入 <output-root>/summary.log 和
+   main/print-out-summary.log。
+
+日志刻意复用 generate_stru.py 打印的同一批行：
+    [BaseStru]       基体结构来源
+    [Stoichiometry]  实际取代/组成
+    [Candidates]     生成的唯一候选数
+    [Screen]         单点筛选进度（done/total）
+    [Relax]          选中候选、逐候选收敛、弛豫批次进度
+    summary.json     最终计数和最低能量（每阶段后读取）
+
+Profile
+-------
+profiles/default.json 是通用 profile：输入 TSV、输出根目录和运行默认值。
+内置 parent library 覆盖常见材料体系。项目专用 profile 可以增加
+label / parent_library / known_bases / require_local_base，而无需修改本脚本：
 
     profiles/default.json  {"csv": "formula/experiment.csv",
                             "output_root": "output/experiment",
@@ -76,37 +64,34 @@ require_local_base without changing this script:
     python batch_generate.py --profile profiles/default.json --sync-bases
     python batch_generate.py --profile profiles/default.json --device cuda
 
-Typical use
------------
-    # inspect the planned stages without running anything
+典型用法
+--------
+    # 只查看规划阶段，不运行
     /home/ziyiguo/project/mattergen/.venv/bin/python \
         batch_generate.py --dry-run
 
-    # run all planned tasks
+    # 运行全部规划任务
     /home/ziyiguo/project/mattergen/.venv/bin/python \
         batch_generate.py
 
-    # run selected tasks, resuming previous checkpoints
+    # 只运行指定任务，并从之前的 checkpoint 续跑
     /home/ziyiguo/project/mattergen/.venv/bin/python \
         batch_generate.py --only exp_001 exp_011 --resume
 
-    # follow the log in another terminal
+    # 在另一个终端跟踪日志
     tail -f output/experiment/run.log
 
-Notes
------
-* The planner uses the "base" column as a family label.  A family can have
-  several concrete parents (for example LPSC -> Li6PS5Cl, Li5.4PS4.4Cl1.6,
-  Li5.5AsS4.5Br1.5, ...).  It prefers a parent that needs fewer stages and
-  that already has a local CIF.
-* A local parent CIF is looked up in basestru/, output/, output_local/,
-  the profile output root, and its _stages/ directory.  If none is found,
-  generate_stru.py is allowed to fall back to Materials Project unless
-  --no-mp is given.
-* Some compositions cannot be reached by host -> dopant + Li compensation
-  (for example the complex oxyhalides exp_073-exp_076, or an unbalanced
-  target such as exp_056).  Those tasks are reported as SKIPPED with the
-  reason instead of being silently changed.
+说明
+----
+* 规划器把 "base" 列当作 family 标签。一个 family 可以有多个具体 parent
+  （例如 LPSC -> Li6PS5Cl、Li5.4PS4.4Cl1.6、Li5.5AsS4.5Br1.5 等）。
+  它优先选择阶段更少且已有本地 CIF 的 parent。
+* 本地 parent CIF 会在 basestru/、output/、output_local/、profile 输出根目录
+  及其 _stages/ 中查找。找不到时，除非指定 --no-mp，否则允许
+  generate_stru.py 回退到 Materials Project。
+* 有些组成无法通过 host -> dopant + Li 补偿达到（例如部分复杂氧卤化物
+  exp_073-exp_076，或电荷不平衡的 exp_056）。这些任务会以 SKIPPED 和原因
+  报告，而不是被静默改变化学式。
 """
 
 from __future__ import annotations
@@ -157,14 +142,12 @@ MLIP = "mattersim"
 DEVICE = "auto"
 S_HALOGEN_FILTER = "free-anion-prefer"
 
-# Adaptive stage budget: small/early stages get a wider screen and more
-# relaxations; large/late stages get fewer relaxations but more steps.
+# 自适应阶段预算：小/早期阶段筛选更宽、弛豫更多；大/后期阶段弛豫更少但步数更多。
 ADAPTIVE_ATOM_SMALL = 200
 ADAPTIVE_ATOM_LARGE = 800
 ADAPTIVE_N_RELAX_MIN = 3
 
-# Parent candidates for each family label.  The planner deduplicates these by
-# composition and tries them in this order.
+# 每个 family 标签的候选 parent；规划器会按组成去重并按此顺序尝试。
 PARENT_LIBRARY: Dict[str, List[str]] = {
     "LPSC": [
         "Li6PS5Cl",
@@ -202,13 +185,11 @@ PARENT_LIBRARY: Dict[str, List[str]] = {
     ],
 }
 
-# When True, a task may only start from a base that already has a local CIF, or
-# from another task in the same CSV that will be generated first.  Useful for
-# fully offline/local-only runs.
+# 为 True 时，任务只能从已有本地 CIF 的 base 或同一 CSV 中先生成的任务开始；
+# 适合完全离线/本地运行。
 REQUIRE_LOCAL_BASE = False
 
-# Stable parents that may be used as a "target == parent" task even when they
-# are not another row in the formula list.
+# 可作为 target == parent 任务的稳定 parent，即使它不是清单中的另一行。
 KNOWN_BASES = {
     "Li6PS5Cl",
     "Li3PS4",
@@ -221,16 +202,15 @@ KNOWN_BASES = {
     "Li3InCl6",
     "Li3YCl6",
     "Li3YBr6",
-    # Frequently used doped parents in this project.  Treating them as bases
-    # lets the planner stop at the parent instead of building a circular
-    # parent -> target -> parent chain.
+    # 项目中常用的掺杂 parent。把它们视为 base 可以让规划器停在 parent，
+    # 避免 parent -> target -> parent 的循环。
     "Li5.5AsS4.5Br1.5",
     "Li6.7Si0.7Sb0.3S5I",
     "Li9.54Si1.74P1.44S11.7Br0.3",
     "Li9.54Si1.74P1.44S11.1Br0.3O0.6",
 }
 
-# Oxidation states used only for planning / charge-balanced intermediate Li.
+# 仅用于规划和 Li 电荷平衡的氧化态。
 BASE_OX = {
     "Li": 1,
     "P": 5,
@@ -287,7 +267,7 @@ RELAX_PROGRESS_RE = re.compile(
 
 
 # ---------------------------------------------------------------------------
-# Formula helpers
+# 化学式工具
 # ---------------------------------------------------------------------------
 
 def _expand_parentheses(match: re.Match) -> str:
@@ -300,7 +280,7 @@ def _expand_parentheses(match: re.Match) -> str:
 
 
 def parse_formula(formula: str) -> Dict[str, float]:
-    """Parse a formula with decimal subscripts and simple parentheses."""
+    """解析带小数下标和简单括号的化学式。"""
     text = str(formula).replace(" ", "")
     while "(" in text:
         expanded = re.sub(
@@ -354,7 +334,7 @@ def charge(counts: Dict[str, float], oxidation: Dict[str, int]) -> float:
 
 
 def find_valence_model(*formulas: str) -> Optional[Dict[str, int]]:
-    """Find a consistent oxidation-state assignment for all formulas."""
+    """为所有化学式寻找一致的氧化态分配。"""
     elements = set()
     for formula in formulas:
         elements.update(parse_formula(formula))
@@ -400,7 +380,7 @@ def unique_formulas(formulas: Sequence[str]) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# Planning
+# 规划
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -458,7 +438,7 @@ def plan_path(
     oxidation: Dict[str, int],
     max_depth: int = 4,
 ) -> Optional[List[Tuple[str, str, float, str, float]]]:
-    """Return [(host, dopant, amount, intermediate_formula, charge), ...]."""
+    """返回 [(host, dopant, amount, intermediate_formula, charge), ...]。"""
 
     def recurse(
         state: Dict[str, float],
@@ -617,7 +597,7 @@ def plan_task(
     max_atoms: int = 2000,
     min_formula_units: int = 100,
 ) -> Tuple[Optional[str], List[Stage], str]:
-    """Return (parent, stages, error)."""
+    """返回 (parent, stages, error)。"""
     target_counts = parse_formula(task.formula)
     parents = unique_formulas(PARENT_LIBRARY.get(task.label, []))
     if not parents:
@@ -667,12 +647,11 @@ def plan_task(
             )
             local = 2 if find_base_path(parent) is not None else 0
             if local or is_known_base(parent):
-                # A real base (local CIF or a known stable parent) is ideal.
+                # 真实 base（本地 CIF 或已知稳定 parent）最理想。
                 score = (0, -local, 0.0)
             else:
-                # The target is only "its own parent" because it appears as
-                # another row.  Prefer a real substitution path if one exists,
-                # but keep this as a fallback.
+                # 目标之所以成为“自己的 parent”，只是因为它出现在另一行；
+                # 优先使用真实的取代路径，但保留这个回退方案。
                 score = (1.5, 0.0, 0.0)
             if best_score is None or score < best_score:
                 best_score = score
@@ -745,7 +724,7 @@ def plan_task(
 
 
 # ---------------------------------------------------------------------------
-# Base lookup
+# 基体查找
 # ---------------------------------------------------------------------------
 
 def find_base_path(formula: str) -> Optional[Path]:
@@ -784,7 +763,7 @@ def find_base_path(formula: str) -> Optional[Path]:
 
 
 # ---------------------------------------------------------------------------
-# Logging / progress
+# 日志 / 进度
 # ---------------------------------------------------------------------------
 
 class RunLogger:
@@ -845,8 +824,7 @@ def write_progress(path: Path, tasks: Sequence[Task]) -> None:
             existing = {}
 
     for task in tasks:
-        # A task skipped by --resume already has a complete row; keep its
-        # historical counters instead of replacing them with empty defaults.
+        # 被 --resume 跳过的任务已有完整行；保留历史计数，不要用空默认值覆盖。
         if (
             task.status in {"done_resumed", "skipped_resumed"}
             and task.task_id in existing
@@ -940,7 +918,7 @@ def write_plan(path: Path, tasks: Sequence[Task]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Child process
+# 子进程
 # ---------------------------------------------------------------------------
 
 def _lerp(start: float, end: float, fraction: float) -> float:
@@ -956,15 +934,13 @@ def adaptive_stage_budget(
     stage_index: int,
     args: argparse.Namespace,
 ) -> Dict[str, int]:
-    """Return per-stage n_candidates / n_relax / relax_steps.
+    """返回每个阶段的 n_candidates / n_relax / relax_steps。
 
-    The cell is expanded once per target, so every stage has roughly the same
-    atom count.  Small cells and early stages are cheaper and simpler, so they
-    get a wider screen and more relaxations.  Large cells and late stages get
-    fewer relaxations but more relaxation steps.
+    每个目标的胞只扩一次，因此各阶段原子数大致相同。小胞和早期阶段更便宜，
+    因此筛选更宽、弛豫更多；大胞和后期阶段弛豫更少但步数更多。
 
-    Explicit CLI values for any of the three settings disable adaptation for
-    that setting; --no-adaptive-budget disables all three.
+    显式传入这三个设置中的任意一个，会关闭该项的自适应；
+    --no-adaptive-budget 会关闭全部三项。
     """
     budget = {
         "n_candidates": max(1, args.n_candidates),
@@ -993,9 +969,8 @@ def adaptive_stage_budget(
     )
     complexity = 0.75 * stage_fraction + 0.25 * size
 
-    # Width and relaxation count use independent stage / size factors, so a
-    # large cell suppresses the early-stage relaxation multiplier even when it
-    # is stage 1.
+    # 宽度和弛豫数使用独立的阶段/尺寸因子，因此大胞即使处于 stage 1
+    # 也会压低早期阶段的弛豫倍数。
     if getattr(args, "adaptive_candidates", True):
         stage_factor = _lerp(1.5, 0.75, stage_fraction)
         size_factor = _lerp(1.0, 0.8, size)
@@ -1013,7 +988,7 @@ def adaptive_stage_budget(
         )
         budget["n_relax"] = min(budget["n_relax"], budget["n_candidates"])
     if getattr(args, "adaptive_relax_steps", True):
-        # More steps for late / large cells; never fewer than the base value.
+        # 后期/大胞使用更多步数，但不会少于基础值。
         budget["relax_steps"] = max(
             args.relax_steps,
             _round_budget(
@@ -1170,12 +1145,11 @@ def run_base_only_stage(
     base_path: Optional[Path],
     logger: RunLogger,
 ) -> Dict:
-    """A base-only task just publishes the existing base structure.
+    """base-only 任务直接发布已有基体结构。
 
-    generate_stru.py cannot express "zero substitutions", so calling it with
-    amount=0 fails.  The base CIF is already the requested composition, so copy
-    it into the task output directory and write the summary expected by the
-    rest of the pipeline.
+    generate_stru.py 无法表达“零取代”，传 amount=0 会失败。base CIF
+    本身已经是目标组成，因此直接复制到任务输出目录，并写入后续流程
+    所需的结果汇总。
     """
     if base_path is None:
         raise RuntimeError(f"base-only 任务缺少 base 结构: {stage.base_formula}")
@@ -1384,11 +1358,11 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# 命令行
 # ---------------------------------------------------------------------------
 
 def resolve_profile_path(raw: str) -> Path:
-    """Resolve a profile path: absolute as-is, else project root then script dir."""
+    """解析 profile 路径：绝对路径原样使用，否则依次查项目根目录和脚本目录。"""
     path = Path(str(raw)).expanduser()
     if path.is_absolute():
         return path.resolve()
@@ -1400,7 +1374,7 @@ def resolve_profile_path(raw: str) -> Path:
 
 
 def resolve_csv_path(raw: str) -> Path:
-    """Resolve a CSV path: absolute as-is, else relative to this script first."""
+    """解析 CSV 路径：绝对路径原样使用，否则优先相对脚本目录。"""
     path = Path(str(raw)).expanduser()
     if path.is_absolute():
         return path.resolve()
@@ -1412,10 +1386,10 @@ def resolve_csv_path(raw: str) -> Path:
 
 
 def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
-    """Load a JSON profile: module config + CLI defaults for this project.
+    """读取 JSON profile：模块配置 + 本项目的 CLI 默认值。
 
-    A profile replaces the old "write a small wrapper .py per project" pattern.
-    Paths are resolved relative to this script.
+    profile 替代了以前“每个项目写一个包装 .py”的做法。
+    路径相对本脚本解析。
     """
     global DEFAULT_CSV, OUTPUT_ROOT, REQUIRE_LOCAL_BASE
     global PARENT_LIBRARY, KNOWN_BASES
@@ -1466,7 +1440,7 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
 
 
 def collect_tasks(csv_path: Path, args: argparse.Namespace) -> List[Task]:
-    """Load rows, apply the label / --only / --limit filters and dedupe."""
+    """读取行，应用 label / --only / --limit 过滤并去重。"""
     tasks = load_tasks(csv_path, use_recommended=args.use_recommended)
     if args.label:
         wanted = {label.strip() for label in args.label}
@@ -1478,7 +1452,7 @@ def collect_tasks(csv_path: Path, args: argparse.Namespace) -> List[Task]:
 
 
 def sync_bases() -> int:
-    """Copy output*/<formula>/best_structure.cif into basestru/ (if missing)."""
+    """把 output*/<formula>/best_structure.cif 复制到 basestru/（不存在时）。"""
     dest_dir = BASESTRU_DIR
     dest_dir.mkdir(parents=True, exist_ok=True)
     roots = [
@@ -1503,7 +1477,7 @@ def sync_bases() -> int:
 
 
 def check_bases(tasks: Sequence[Task], args: argparse.Namespace) -> int:
-    """Report base structures that are still missing (following dependencies)."""
+    """报告仍缺失的基体结构（沿依赖关系追踪）。"""
     known_targets = {formula_key(task.formula) for task in tasks}
     by_formula = {}
     for task in tasks:
@@ -1736,7 +1710,7 @@ def load_tasks(path: Path, use_recommended: bool = False) -> List[Task]:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
             raise ValueError(f"空文件: {path}")
-        # Normalize the possible leading space in the "base" header.
+        # 处理 "base" 表头可能带有的前导空格。
         field_map = {name.strip(): name for name in reader.fieldnames}
         id_field = field_map.get("ID")
         formula_field = field_map.get("化学式")
@@ -1785,7 +1759,7 @@ def filter_tasks(
 
 
 def mark_duplicate_formulas(tasks: Sequence[Task]) -> Sequence[Task]:
-    """Keep the first task for each composition; mark later ones as duplicates."""
+    """每个组成保留第一个任务，后续标记为重复。"""
     seen: Dict[Tuple[Tuple[str, float], ...], Task] = {}
     for task in tasks:
         key = formula_key(task.formula)
@@ -1798,7 +1772,7 @@ def mark_duplicate_formulas(tasks: Sequence[Task]) -> Sequence[Task]:
 
 
 def order_tasks(tasks: Sequence[Task]) -> List[Task]:
-    """Run tasks whose target is another task's parent first when possible."""
+    """尽可能先运行 target 是其他任务 parent 的任务。"""
     by_formula = {}
     for task in tasks:
         by_formula.setdefault(formula_key(task.formula), task)
@@ -1879,7 +1853,7 @@ def main() -> int:
     if args.allow_mp:
         args.no_mp = False
 
-    # Explicit CLI values win over the adaptive policy for that setting.
+    # 显式 CLI 值优先于该设置的自适应策略。
     adaptive = bool(args.adaptive_budget)
     args.adaptive_budget = adaptive
     args.adaptive_candidates = adaptive and not flag_given("--n-candidates")

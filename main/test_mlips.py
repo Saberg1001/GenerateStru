@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Smoke-test the configured MLIP backends on CPU or GPU.
+"""在 CPU/GPU 上测试 MLIP 的完整掺杂流程。
 
-Examples:
+默认流程：
+  base  main/basestru/Li6PS5Cl.cif
+  target Li6PS4ClO
+  host  S  ->  dopant O
+  生成 3 个候选 -> 单点能筛选 -> 取 Top-1 做弛豫
+
+示例：
     uv run main/test_mlips.py --device auto
-    uv run main/test_mlips.py --device cuda --relax-steps 2
+    uv run main/test_mlips.py --device cuda --relax-steps 20
     uv run main/test_mlips.py --mlips orb mace --device cuda
 
-Results are written to output/testgpu by default.
+结果默认写入 output/testgpu。
 """
 
 from __future__ import annotations
@@ -18,7 +24,6 @@ import shutil
 import subprocess
 import sys
 import time
-import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -28,161 +33,264 @@ sys.path.insert(0, str(MAIN))
 
 from mlip_env import resolve_mlip_python  # noqa: E402
 
-DEFAULT_STRUCTURE = MAIN / "basestru" / "Li3InCl6.cif"
+DEFAULT_BASE = MAIN / "basestru" / "Li6PS5Cl.cif"
+DEFAULT_TARGET = "Li6PS4ClO"
 DEFAULT_OUTPUT = ROOT / "output" / "testgpu"
 DEFAULT_MLIPS = ("mattersim", "mace", "chgnet", "sevenn", "grace", "orb")
-DEFAULT_MODELS = {
-    "mattersim": "models/mattersim-v1.0.0-1M.pth",
-    "mace": "models/mace-mpa-0-medium.model",
-    "chgnet": "models/chgnet_0.3.0_e29f68s314m37.pth.tar",
-    "grace": "models/GRACE-2L-OMAT-large-ft-AM-model.tar.gz",
-    "orb": "models/orb-v3-direct-20-omat-20250404.ckpt",
-}
 
 
-def default_model(mlip):
-    if mlip == "sevenn":
-        return "7net-0"
-    relative = DEFAULT_MODELS.get(mlip)
-    if not relative:
+def tail(path, lines=20):
+    try:
+        content = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(content[-lines:])
+
+
+def read_backend_summary(backend_output):
+    path = backend_output / "summary.json"
+    if not path.is_file():
         return None
-    path = ROOT / relative
-    return str(path) if path.is_file() else None
-
-
-def torch_info():
-    info = {
-        "torch_version": None,
-        "cuda_available": False,
-        "gpu": None,
-    }
     try:
-        import torch
-
-        info["torch_version"] = torch.__version__
-        info["cuda_available"] = bool(torch.cuda.is_available())
-        if info["cuda_available"]:
-            info["gpu"] = torch.cuda.get_device_name(0)
-    except Exception:
-        pass
-    return info
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
-def tensorflow_info():
-    info = {
-        "tf_version": None,
-        "tf_gpu_devices": [],
-    }
-    try:
-        import tensorflow as tf
+def run_backend(args, mlip):
+    interpreter = resolve_mlip_python(mlip, default=sys.executable)
+    backend_output = args.output_root / mlip
+    backend_output.mkdir(parents=True, exist_ok=True)
+    log_file = args.output_root / "logs" / f"{mlip}.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
 
-        info["tf_version"] = tf.__version__
-        info["tf_gpu_devices"] = [
-            device.name for device in tf.config.list_physical_devices("GPU")
-        ]
-    except Exception:
-        pass
-    return info
+    command = [
+        interpreter,
+        str(MAIN / "generate_stru.py"),
+        "--base-structure",
+        str(args.base_structure),
+        "--target-formula",
+        args.target_formula,
+        "--host",
+        args.host,
+        "--dopant",
+        args.dopant,
+        "--n-candidates",
+        str(args.n_candidates),
+        "--n-relax",
+        str(args.n_relax),
+        "--relax-steps",
+        str(args.relax_steps),
+        "--fmax",
+        str(args.fmax),
+        "--mlip",
+        mlip,
+        "--device",
+        args.device,
+        "--output",
+        str(backend_output),
+    ]
+    if not args.relax_cell:
+        command.append("--no-relax-cell")
+    if args.model:
+        command += ["--model", args.model]
 
-
-def run_worker(args):
-    result = {
-        "backend": args.worker,
-        "status": "fail",
-        "device_requested": args.device,
-        "resolved_device": None,
-        "model": args.model or default_model(args.worker),
-        "structure": str(Path(args.structure).resolve()),
-        "num_atoms": None,
-        "formula": None,
-        "energy_eV": None,
-        "energy_per_atom_eV": None,
-        "seconds": None,
-        "relax_steps": args.relax_steps,
-        "relax_energy_per_atom_eV": None,
-        "relax_converged": None,
-        "error": None,
-        "traceback": None,
-    }
-    result.update(torch_info())
-    if args.worker == "grace":
-        result.update(tensorflow_info())
-
+    print(f"\n=== {mlip} ({interpreter}) ===", flush=True)
     started = time.monotonic()
     try:
-        from pymatgen.core import Structure
-
-        from potentials import create_potential
-
-        structure = Structure.from_file(args.structure)
-        result["num_atoms"] = len(structure)
-        result["formula"] = structure.composition.reduced_formula
-
-        potential = create_potential(
-            args.worker,
-            device=args.device,
-            model=result["model"],
+        completed = subprocess.run(
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=args.timeout,
         )
-        result["resolved_device"] = getattr(potential, "device", None)
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        returncode = completed.returncode
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        returncode = -1
 
-        energy, energy_per_atom = potential.screen(
-            [structure], batch_size=1
-        )[0]
-        result.update(
-            {
-                "status": "ok",
-                "energy_eV": float(energy),
-                "energy_per_atom_eV": float(energy_per_atom),
-            }
+    log_file.write_text(stdout + stderr, encoding="utf-8")
+    seconds = round(time.monotonic() - started, 2)
+    summary = read_backend_summary(backend_output)
+
+    if summary is None:
+        return {
+            "backend": mlip,
+            "status": "fail",
+            "seconds": seconds,
+            "returncode": returncode,
+            "interpreter": interpreter,
+            "output_dir": str(backend_output),
+            "log": str(log_file),
+            "error": "未生成 summary.json\n" + tail(log_file),
+        }
+
+    candidate_count = int(summary.get("candidate_count") or 0)
+    screened_count = int(summary.get("screened_count") or 0)
+    selected = int(summary.get("selected_for_relaxation") or 0)
+    relaxed = int(summary.get("relaxed_count") or 0)
+    converged = int(summary.get("converged_count") or 0)
+    best_energy = summary.get("best_energy_per_atom_ev")
+
+    errors = []
+    if candidate_count < args.n_candidates:
+        errors.append(
+            f"候选数 {candidate_count}/{args.n_candidates}"
         )
+    if screened_count < candidate_count:
+        errors.append(f"筛选 {screened_count}/{candidate_count}")
+    if relaxed < args.n_relax:
+        errors.append(f"弛豫 {relaxed}/{args.n_relax}")
+    if best_energy is None:
+        errors.append("没有最低能量")
 
-        if args.relax_steps > 0:
-            relax_result = potential.relax(
-                [structure],
-                fmax=args.fmax,
-                steps=args.relax_steps,
-                relax_cell=False,
-                max_natoms_per_batch=128,
-                timeout=args.relax_timeout,
-                label="test",
-            )[0]
-            result.update(
-                {
-                    "relax_energy_per_atom_eV": relax_result.get(
-                        "energy_per_atom"
-                    ),
-                    "relax_converged": relax_result.get("converged"),
-                    "relax_error": relax_result.get("error"),
-                }
-            )
-    except Exception as exc:
-        result["error"] = f"{type(exc).__name__}: {exc}"
-        result["traceback"] = traceback.format_exc()
-    finally:
-        result["seconds"] = round(time.monotonic() - started, 2)
+    if relaxed >= args.n_relax and best_energy is not None:
+        status = "ok" if not errors else "partial"
+    elif candidate_count or screened_count:
+        status = "partial"
+    else:
+        status = "fail"
 
-    result_path = Path(args.result_file)
-    result_path.parent.mkdir(parents=True, exist_ok=True)
-    result_path.write_text(
-        json.dumps(result, indent=2, ensure_ascii=False),
+    return {
+        "backend": mlip,
+        "status": status,
+        "candidate_count": candidate_count,
+        "candidate_target": args.n_candidates,
+        "screened_count": screened_count,
+        "selected_for_relaxation": selected,
+        "relaxed_count": relaxed,
+        "converged_count": converged,
+        "best_candidate_id": summary.get("best_candidate_id"),
+        "best_energy_per_atom_ev": best_energy,
+        "best_converged": summary.get("best_converged"),
+        "formula": summary.get("formula"),
+        "num_atoms": summary.get("num_atoms"),
+        "seconds": seconds,
+        "returncode": returncode,
+        "interpreter": interpreter,
+        "output_dir": str(backend_output),
+        "log": str(log_file),
+        "error": "；".join(errors) if errors else None,
+    }
+
+
+def write_outputs(args, rows):
+    output = args.output_root
+    summary = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "base_structure": str(args.base_structure),
+        "target_formula": args.target_formula,
+        "host": args.host,
+        "dopant": args.dopant,
+        "n_candidates": args.n_candidates,
+        "n_relax": args.n_relax,
+        "relax_steps": args.relax_steps,
+        "fmax": args.fmax,
+        "relax_cell": args.relax_cell,
+        "device": args.device,
+        "results": rows,
+    }
+    (output / "summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    return 0
+
+    fields = [
+        "backend",
+        "status",
+        "candidate_count",
+        "candidate_target",
+        "screened_count",
+        "selected_for_relaxation",
+        "relaxed_count",
+        "converged_count",
+        "best_candidate_id",
+        "best_energy_per_atom_ev",
+        "best_converged",
+        "formula",
+        "num_atoms",
+        "seconds",
+        "returncode",
+        "interpreter",
+        "output_dir",
+        "log",
+        "error",
+    ]
+    with open(output / "summary.csv", "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({name: row.get(name) for name in fields})
+
+    lines = [
+        "",
+        "=" * 78,
+        f"MLIP 掺杂测试完成：{len(rows)} 个后端",
+        f"base={args.base_structure}",
+        f"target={args.target_formula}  {args.host}->{args.dopant}",
+        f"candidates={args.n_candidates}  relax_top={args.n_relax}",
+        f"output={output}",
+        "=" * 78,
+    ]
+    for row in rows:
+        lines.append(
+            f"{row.get('backend'):10s} {row.get('status'):7s} "
+            f"candidates={row.get('candidate_count')}/"
+            f"{row.get('candidate_target')} "
+            f"screened={row.get('screened_count')} "
+            f"relaxed={row.get('relaxed_count')}/{args.n_relax} "
+            f"best={row.get('best_energy_per_atom_ev')} "
+            f"error={row.get('error')}"
+        )
+    text = "\n".join(lines)
+    print(text)
+    (output / "run.log").write_text(text + "\n", encoding="utf-8")
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="测试所有 MLIP 后端能否在 CPU/GPU 上加载和计算",
+        description="测试 MLIP 的掺杂生成、单点筛选和 Top-1 弛豫流程",
     )
     parser.add_argument(
-        "--structure",
-        default=str(DEFAULT_STRUCTURE),
-        help="测试用 CIF 结构",
+        "--base-structure",
+        default=str(DEFAULT_BASE),
+        help="base CIF 结构",
     )
     parser.add_argument(
-        "--output",
-        default=str(DEFAULT_OUTPUT),
-        help="输出目录",
+        "--target-formula",
+        default=DEFAULT_TARGET,
+        help="目标化学式",
+    )
+    parser.add_argument("--host", default="S", help="被替换元素")
+    parser.add_argument("--dopant", default="O", help="掺杂元素")
+    parser.add_argument(
+        "--n-candidates",
+        type=int,
+        default=3,
+        help="生成候选数",
+    )
+    parser.add_argument(
+        "--n-relax",
+        type=int,
+        default=1,
+        help="弛豫候选数；默认只弛豫单点能 Top-1",
+    )
+    parser.add_argument(
+        "--relax-steps",
+        type=int,
+        default=5,
+        help="每个结构的最大弛豫步数；冒烟测试默认 5",
+    )
+    parser.add_argument("--fmax", type=float, default=0.5)
+    parser.add_argument(
+        "--relax-cell",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="弛豫时是否优化晶胞",
     )
     parser.add_argument(
         "--device",
@@ -203,195 +311,52 @@ def build_parser():
         help="覆盖所有后端的模型；通常保持默认",
     )
     parser.add_argument(
-        "--relax-steps",
-        type=int,
-        default=0,
-        help="每个模型额外跑多少步弛豫；0 表示只做单点能",
+        "--output",
+        default=str(DEFAULT_OUTPUT),
+        help="输出目录",
     )
-    parser.add_argument("--fmax", type=float, default=0.5)
-    parser.add_argument("--relax-timeout", type=float, default=0.0)
     parser.add_argument(
         "--timeout",
         type=float,
         default=1800.0,
-        help="单个后端子进程的墙钟超时秒数",
+        help="单个后端的墙钟超时秒数",
     )
     parser.add_argument(
         "--allow-failures",
         action="store_true",
         help="有后端失败时仍返回 0",
     )
-    parser.add_argument("--worker", choices=DEFAULT_MLIPS)
-    parser.add_argument("--result-file")
     return parser
-
-
-def run_orchestrator(args, parser):
-    structure = Path(args.structure).expanduser()
-    if not structure.is_absolute():
-        structure = ROOT / structure
-    if not structure.is_file():
-        parser.error(f"测试结构不存在: {structure}")
-
-    output = Path(args.output).expanduser()
-    if not output.is_absolute():
-        output = ROOT / output
-    output.mkdir(parents=True, exist_ok=True)
-    logs = output / "logs"
-    logs.mkdir(exist_ok=True)
-    shutil.copy2(structure, output / "input.cif")
-
-    run_log = output / "run.log"
-    rows = []
-    lines = [
-        f"timestamp={datetime.now().isoformat(timespec='seconds')}",
-        f"structure={structure}",
-        f"device={args.device}",
-        f"relax_steps={args.relax_steps}",
-    ]
-    print("\n".join(lines), flush=True)
-
-    for mlip in args.mlips:
-        interpreter = resolve_mlip_python(mlip, default=sys.executable)
-        result_file = output / f"{mlip}.json"
-        log_file = logs / f"{mlip}.log"
-        command = [
-            interpreter,
-            str(Path(__file__).resolve()),
-            "--worker",
-            mlip,
-            "--structure",
-            str(structure),
-            "--device",
-            args.device,
-            "--result-file",
-            str(result_file),
-            "--relax-steps",
-            str(args.relax_steps),
-            "--fmax",
-            str(args.fmax),
-            "--relax-timeout",
-            str(args.relax_timeout),
-        ]
-        if args.model:
-            command += ["--model", args.model]
-
-        print(f"\n=== {mlip} ({interpreter}) ===", flush=True)
-        started = time.monotonic()
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                timeout=args.timeout,
-            )
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
-            returncode = completed.returncode
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout or ""
-            stderr = exc.stderr or ""
-            returncode = -1
-        log_file.write_text(stdout + stderr, encoding="utf-8")
-
-        if result_file.is_file():
-            result = json.loads(result_file.read_text(encoding="utf-8"))
-        else:
-            result = {
-                "backend": mlip,
-                "status": "fail",
-                "error": f"worker 没有生成结果文件 (returncode={returncode})",
-                "seconds": round(time.monotonic() - started, 2),
-            }
-        result["interpreter"] = interpreter
-        result["worker_returncode"] = returncode
-        result["log"] = str(log_file)
-        rows.append(result)
-        print(
-            f"{mlip}: {result.get('status')} "
-            f"energy_per_atom={result.get('energy_per_atom_eV')} "
-            f"error={result.get('error')}",
-            flush=True,
-        )
-
-    summary = {
-        "timestamp": datetime.now().isoformat(timespec="seconds"),
-        "structure": str(structure),
-        "device": args.device,
-        "relax_steps": args.relax_steps,
-        "results": rows,
-    }
-    (output / "summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-    csv_fields = [
-        "backend",
-        "status",
-        "device_requested",
-        "resolved_device",
-        "torch_version",
-        "cuda_available",
-        "gpu",
-        "tf_version",
-        "tf_gpu_devices",
-        "model",
-        "num_atoms",
-        "formula",
-        "energy_eV",
-        "energy_per_atom_eV",
-        "seconds",
-        "relax_steps",
-        "relax_energy_per_atom_eV",
-        "relax_converged",
-        "error",
-        "interpreter",
-        "log",
-    ]
-    with open(output / "summary.csv", "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=csv_fields)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({field: row.get(field) for field in csv_fields})
-
-    summary_lines = [
-        "",
-        "=" * 78,
-        f"MLIP test finished: {len(rows)} backend(s)",
-        f"output: {output}",
-        "=" * 78,
-    ]
-    for row in rows:
-        summary_lines.append(
-            f"{row.get('backend'):10s} {row.get('status'):4s} "
-            f"device={row.get('resolved_device')} "
-            f"torch={row.get('torch_version')} "
-            f"cuda={row.get('cuda_available')} "
-            f"gpu={row.get('gpu')} "
-            f"tf_gpu={row.get('tf_gpu_devices')} "
-            f"E/atom={row.get('energy_per_atom_eV')} "
-            f"error={row.get('error')}"
-        )
-    text = "\n".join(summary_lines)
-    print(text)
-    run_log.write_text("\n".join(lines) + "\n" + text + "\n", encoding="utf-8")
-
-    failures = [row for row in rows if row.get("status") != "ok"]
-    if failures and not args.allow_failures:
-        return 1
-    return 0
 
 
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if args.worker:
-        if not args.result_file:
-            parser.error("--worker 需要 --result-file")
-        return run_worker(args)
-    return run_orchestrator(args, parser)
+
+    base = Path(args.base_structure).expanduser()
+    if not base.is_absolute():
+        base = ROOT / base
+    if not base.is_file():
+        parser.error(f"base 结构不存在: {base}")
+    args.base_structure = base.resolve()
+
+    output = Path(args.output).expanduser()
+    if not output.is_absolute():
+        output = ROOT / output
+    args.output_root = output
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "logs").mkdir(exist_ok=True)
+    shutil.copy2(args.base_structure, output / "base_input.cif")
+
+    rows = []
+    for mlip in args.mlips:
+        rows.append(run_backend(args, mlip))
+
+    write_outputs(args, rows)
+    failures = [row for row in rows if row.get("status") != "ok"]
+    if failures and not args.allow_failures:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

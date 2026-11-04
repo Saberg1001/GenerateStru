@@ -361,12 +361,11 @@ def infer_substitution_elements(
     host=None,
     dopant=None,
 ):
-    """Infer host/dopant elements from the base and target compositions.
+    """从 base 与 target 的组成推断 host/dopant 元素。
 
-    The compensating element is excluded from the host/dopant candidates,
-    because it may change in either direction (for example Li removal or
-    Li insertion).  Explicit ``host`` / ``dopant`` values take precedence;
-    missing values are inferred when the composition change is unambiguous.
+    补偿元素会从 host/dopant 候选中排除，因为它可能增加也可能减少
+    （例如脱 Li 或补 Li）。显式传入的 ``host`` / ``dopant`` 优先；
+    仅在组成变化唯一时推断缺失值。
     """
     base = formula_dict(base_formula)
     target = formula_dict(target_formula)
@@ -701,7 +700,7 @@ def find_base_structure(basestru_dir, base_formula):
 
 
 def load_env_file():
-    """Load project-root .env without overriding existing environment vars."""
+    """读取项目根目录 .env，但不覆盖已有的环境变量。"""
     env_path = Path(__file__).resolve().parent.parent / ".env"
     if not env_path.is_file():
         return
@@ -2136,8 +2135,8 @@ def build_parser():
         description="材料掺杂 + 间隙位点搜索 + MLIP（默认 MatterSim）弛豫",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    # Parameter fields, types, choices, defaults and help come from the shared
-    # GenerationParams class.  Only standalone-CLI default overrides live here.
+    # 参数名、类型、选项、默认值和帮助都来自共享的 GenerationParams 类；
+    # 这里只放独立 CLI 的历史默认值覆盖。
     add_engine_arguments(
         parser,
         {

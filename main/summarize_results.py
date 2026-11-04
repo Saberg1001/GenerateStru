@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Summarize the per-target results of a generation run.
+汇总一次生成运行中每个目标的结果。
 
-For every target it reports:
-  - whether candidate generation reached the expected count;
-  - how many candidates were screened / selected / relaxed;
-  - how many relaxations converged (from ranking.csv and summary.json);
-  - the best energy and whether the best structure is converged;
-  - a verdict plus any flags worth looking at.
+对每个目标报告：
+  - 候选生成是否达到预期数量；
+  - 筛选 / 选中 / 弛豫的候选数；
+  - 收敛的弛豫数（来自 ranking.csv 和 summary.json）；
+  - 最低能量以及最优结构是否收敛；
+  - 结论和需要关注的问题标记。
 
-It reads, in order of preference:
-  <root>/progress.csv            (task status, including failures)
-  <root>/<formula>/summary.json  (counts after the run)
-  <root>/<formula>/ranking.csv   (per-candidate converged flags)
+按以下顺序读取：
+  <root>/progress.csv            任务状态，包括失败
+  <root>/<formula>/summary.json  运行后的计数
+  <root>/<formula>/ranking.csv   每个候选的收敛标记
 
-Usage:
+用法：
     python summarize_results.py                       # output/lpsc
     python summarize_results.py --root output/experiment
     python summarize_results.py --root output/lpsc --log print-out-summary.log
-    python summarize_results.py --root A --root B     # several roots, one file
+    python summarize_results.py --root A --root B     # 多个根目录写到一个文件
 
-The log is ASCII-only so it can be viewed/transferred anywhere.
+日志只包含 ASCII 字符，便于在任何环境查看和传输。
 """
 
 from __future__ import annotations

@@ -2,6 +2,7 @@ PPT/
 .venv/
 .venv-mace/
 .venv-orb/
+.venv-grace/
 __pycache__/
 *.pyc
 .kilo/

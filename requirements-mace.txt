@@ -1,0 +1,17 @@
+# 可选的 MACE 环境（e3nn 0.4.4 与 MatterSim 的 e3nn>=0.5 冲突）。
+#
+# uv venv .venv-mace --python 3.10
+# uv pip install --python .venv-mace/bin/python \
+#   --index-strategy unsafe-best-match -r requirements-mace.txt
+#
+# torch 固定为项目使用的 CUDA 11.8 轮子。
+--extra-index-url https://download.pytorch.org/whl/cu118
+
+mace-torch==0.3.16
+e3nn==0.4.4
+torch==2.2.1+cu118
+numpy==1.26.4
+pymatgen==2024.10.29
+ase==3.25.0
+mp-api==0.43.0
+python-dotenv>=1.0,<2

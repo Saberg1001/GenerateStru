@@ -1,21 +1,20 @@
-"""Machine-learning interatomic potential (MLIP) backends.
+"""机器学习势函数（MLIP）后端。
 
-The structure-generation pipeline only depends on the small ``BasePotential``
-interface, so adding a new optimizer backend does not require touching
-``generate_stru.py``.  MatterSim keeps its native batch relaxer; the other
-backends share :class:`AseCalculatorPotential`, which implements screening
-and relaxation on top of an ASE calculator.
+结构生成流程只依赖很小的 ``BasePotential`` 接口，因此新增优化器后端
+不需要修改 ``generate_stru.py``。MatterSim 保留原生批量弛豫器；其余后端
+共用 :class:`AseCalculatorPotential`，在 ASE calculator 上实现筛选和弛豫。
 """
 
 from __future__ import annotations
 
 import gc
+import os
 import time
 from pathlib import Path
 
 
 class PotentialUnavailable(RuntimeError):
-    """The requested MLIP backend cannot be used in this environment."""
+    """当前环境无法使用请求的 MLIP 后端。"""
 
 
 MattersimUnavailable = PotentialUnavailable
@@ -40,7 +39,7 @@ DEFAULT_ORB_MODEL = (
 
 
 def resolve_device(device="auto"):
-    """Resolve ``auto`` to an actually available torch device."""
+    """把 ``auto`` 解析为实际可用的 torch 设备。"""
     if device and device != "auto":
         return device
 
@@ -59,11 +58,10 @@ def resolve_device(device="auto"):
 
 
 def resolve_model_path(load_path):
-    """Validate a model argument for backends that load pickle checkpoints.
+    """校验通过 pickle 加载权重的后端模型参数。
 
-    Only preset model names or existing local files are accepted.  Loading a
-    local checkpoint is equivalent to executing its pickle payload, so the
-    caller is warned to use trusted files only.
+    只接受预置模型名或已存在的本地文件。加载本地 checkpoint 等价于执行
+    其中的 pickle 内容，因此会提示调用方只使用可信来源的文件。
     """
     if not load_path:
         return None
@@ -86,7 +84,7 @@ def resolve_model_path(load_path):
 
 
 def model_identity(load_path):
-    """Stable model identity used by the ML-result fingerprint."""
+    """用于 ML 结果指纹的稳定模型标识。"""
     if not load_path:
         return "default"
     if Path(load_path).name.lower() in PRESET_MODELS:
@@ -100,12 +98,12 @@ def model_identity(load_path):
 
 
 class BasePotential:
-    """Minimal interface every MLIP backend must implement."""
+    """每个 MLIP 后端必须实现的最小接口。"""
 
     name = "base"
 
     def screen(self, structures, batch_size=8):
-        """Return ``(energy, energy_per_atom)`` for each structure."""
+        """返回每个结构的 ``(energy, energy_per_atom)``。"""
         raise NotImplementedError
 
     def relax(
@@ -119,12 +117,12 @@ class BasePotential:
         timeout=0.0,
         label="",
     ):
-        """Return one result dict per input structure."""
+        """为每个输入结构返回一个结果字典。"""
         raise NotImplementedError
 
 
 class MatterSimPotential(BasePotential):
-    """MatterSim MLP backend (single-point screening + batch relaxation)."""
+    """MatterSim MLP 后端（单点能筛选 + 批量弛豫）。"""
 
     name = "mattersim"
 
@@ -274,10 +272,10 @@ class _AseTimeout(RuntimeError):
 
 
 class AseCalculatorPotential(BasePotential):
-    """Shared ASE-calculator backend for non-MatterSim MLIPs.
+    """非 MatterSim MLIP 共用的 ASE calculator 后端。
 
-    Subclasses only implement ``build_calculator``; screening and relaxation
-    use the same ASE code path and therefore report identical result fields.
+    子类只需实现 ``build_calculator``；筛选和弛豫走同一套 ASE 代码，
+    因此返回的结果字段完全一致。
     """
 
     name = "ase"
@@ -455,8 +453,8 @@ class ChgNetPotential(AseCalculatorPotential):
         results = []
         for structure in structures:
             prediction = self.net.predict_structure(structure)
-            # CHGNet returns energy in eV/atom; the pipeline stores total eV
-            # plus eV/atom, so convert explicitly here.
+            # CHGNet 返回的是 eV/atom；流程同时保存总能量 eV 和
+            # eV/atom，因此这里显式换算。
             energy_per_atom = float(prediction["e"])
             energy = energy_per_atom * len(structure)
             results.append((energy, energy_per_atom))
@@ -610,7 +608,25 @@ class GracePotential(AseCalculatorPotential):
     name = "grace"
     default_model = "GRACE-2L-OMAT-large-ft-AM"
 
+    def __init__(self, device="auto", model=None):
+        self.requested_device = device
+        if device == "auto":
+            device = "cpu"
+        super().__init__(device=device, model=model)
+
     def build_calculator(self):
+        if self.device == "cpu":
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
+            if self.requested_device == "auto":
+                print(
+                    "[GRACE] auto -> cpu；如需 TensorFlow GPU，"
+                    "请显式使用 --device cuda 并配置 TF CUDA 栈"
+                )
+            else:
+                print("[GRACE] device=cpu")
+        else:
+            print(f"[GRACE] device={self.device}")
+
         try:
             from tensorpotential.calculator import TPCalculator, grace_fm
             from tensorpotential.calculator.foundation_models import (
@@ -670,7 +686,7 @@ class GracePotential(AseCalculatorPotential):
 
 
 def _extract_grace_archive(path):
-    """Extract a GRACE ``.tar.gz`` into the GRACE cache and return its dir."""
+    """把 GRACE ``.tar.gz`` 解压到缓存目录并返回模型目录。"""
     import tarfile
 
     target = Path.home() / ".cache" / "grace" / path.name
@@ -724,7 +740,7 @@ _BACKENDS = {
 
 
 def create_potential(mlip="mattersim", device="auto", model=None):
-    """Build the selected backend, or return ``None`` for ``mlip='none'``."""
+    """构建所选后端；``mlip='none'`` 时返回 ``None``。"""
     if mlip in (None, "none"):
         return None
     try:
@@ -747,7 +763,7 @@ def make_step_tracked_relaxer(
     progress_every=25,
     label="",
 ):
-    """Build a BatchRelaxer that records per-structure step/time statistics."""
+    """构建会记录每个结构步数和耗时的 BatchRelaxer。"""
     from mattersim.applications.batch_relax import BatchRelaxer
 
     class StepTrackedBatchRelaxer(BatchRelaxer):

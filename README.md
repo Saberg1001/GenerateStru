@@ -67,7 +67,7 @@ uv sync --frozen
 python -m pip install -r requirements.txt
 ```
 
-MatterSim 使用 PyTorch。锁文件中的 `torch==2.2.1+cu118` 是 CUDA 11.8 轮子，
+MatterSim 使用 PyTorch。锁文件中的 `torch==2.6.0+cu118` 是 CUDA 11.8 轮子，
 没有 GPU 的机器也可以安装并运行，`--device auto` 会自动回退到 CPU。
 
 ### 模型文件
@@ -95,12 +95,31 @@ pickle 加载，只应使用可信来源的权重。
 一次任务只使用一个 MLIP，默认 `mattersim`。各后端的环境位置：
 
 ```text
-.venv/        mattersim / chgnet / sevenn / grace / orb
+.venv/        mattersim / chgnet / sevenn / grace(CPU) / orb
 .venv-mace/   mace（e3nn==0.4.4，不能与 MatterSim 共用环境）
+.venv-grace/  grace GPU（TF CUDA 12.5；可选）
 ```
 
 Orb 已合并进主 `.venv`；直接执行 `uv sync` 即可安装，不再需要 `.venv-orb`。
 
+`uv sync` 会创建/更新主 `.venv`；另外两个环境依赖冲突，不能由同一个
+`uv sync` 一并安装，需要手动创建：
+
+```bash
+# 1) 主环境：uv sync 会创建 .venv 并安装主依赖
+uv sync --frozen
+
+# 2) MACE：e3nn==0.4.4，不能与 MatterSim 共用
+uv venv .venv-mace --python 3.10
+uv pip install --python .venv-mace/bin/python \
+  --index-strategy unsafe-best-match -r requirements-mace.txt
+
+# 3) GRACE GPU：TensorFlow CUDA 12.5 / cuDNN 9，可选
+uv venv .venv-grace --python 3.10
+uv pip install --python .venv-grace/bin/python -r requirements-grace-gpu.txt
+```
+
+如果只跑 CPU，不需要 `.venv-grace`；GRACE 会回退主 `.venv` 的 TF CPU。
 `generate_stru.py`、`order_stru.py` 会在启动时按 `--mlip` 自动切换解释器；
 `batch_generate.py` 也会为每个子任务选择对应解释器。默认模型：
 
@@ -116,19 +135,19 @@ Orb 已合并进主 `.venv`；直接执行 `uv sync` 即可安装，不再需要
 
 #### MLIP 可用性实测
 
-2026-11-03 在 CPU 上实测。测试结构为
-`main/basestru/Li3InCl6.cif`（120 原子），只做单点能，
-用于确认模型能加载并推理；绝对能量不可跨模型比较，耗时包含首次加载。
-可用 `uv run main/test_mlips.py --device cpu` 复现。
+2026-11-04 在 CPU 上实测。base 为 `main/basestru/Li6PS5Cl.cif`，
+目标为 `Li6PS4ClO`（S→O），生成 3 个候选，单点筛选后弛豫 Top-1，
+弛豫步数 5。目标胞为 13 原子。绝对能量不可跨模型比较，短步数下部分结构
+未必收敛，收敛标记见各后端 `summary.json`。
 
-| 后端 | 环境 | 依赖版本 | 默认模型 | 主流程可用 | 单点能 (eV/atom) | 耗时 |
+| 后端 | 环境 | 依赖版本 | 默认模型 | 候选/筛选/弛豫 | 最低 E/atom | 耗时 |
 |---|---|---|---|---|---|---|
-| `mattersim` | `.venv` | mattersim 1.1.2 / torch 2.6.0+cu118 | MatterSim 1M | 是 | -3.475240 | 9.24 s |
-| `chgnet` | `.venv` | chgnet 0.3.8 | CHGNet 0.3.0 | 是 | -3.837698 | 2.68 s |
-| `sevenn` | `.venv` | sevenn 0.13.0 | 7net-0 (MPtrj) | 是 | -3.468042 | 5.55 s |
-| `grace` | `.venv` | tensorpotential 0.6.2.1 | GRACE-2L-OMAT-large-ft-AM | 是 | -3.459017 | 22.39 s |
-| `mace` | `.venv-mace` | mace-torch 0.3.16 / torch 2.2.1+cu118 | MACE-MPA-0 medium | 是 | -3.458028 | 5.98 s |
-| `orb` | `.venv` | orb-models 0.5.5 / torch 2.6.0+cu118 | Orb-v3-direct-20-omat | 是 | -3.447702 | 23.35 s |
+| `mattersim` | `.venv` | mattersim 1.1.2 / torch 2.6.0+cu118 | MatterSim 1M | 3/3/1 | -4.221294 | 6.65 s |
+| `chgnet` | `.venv` | chgnet 0.3.8 | CHGNet 0.3.0 | 3/3/1 | -4.586296 | 7.69 s |
+| `sevenn` | `.venv` | sevenn 0.13.0 | 7net-0 (MPtrj) | 3/3/1 | -4.270026 | 11.43 s |
+| `grace` | `.venv` | tensorpotential 0.6.2.1 | GRACE-2L-OMAT-large-ft-AM | 3/3/1 | -4.312777 | 64.64 s |
+| `mace` | `.venv-mace` | mace-torch 0.3.16 / torch 2.2.1+cu118 | MACE-MPA-0 medium | 3/3/1 | -4.237345 | 9.35 s |
+| `orb` | `.venv` | orb-models 0.5.5 / torch 2.6.0+cu118 | Orb-v3-direct-20-omat | 3/3/1 | -4.314583 | 20.18 s |
 
 #### MLIP CPU/GPU 测试
 
@@ -140,16 +159,46 @@ uv run main/test_mlips.py --device cpu
 uv run main/test_mlips.py --device cuda --relax-steps 2
 ```
 
-默认测试 `main/basestru/Li3InCl6.cif`，结果写到 `output/testgpu/`：
-`summary.csv`、`summary.json`、每个后端的 JSON 和 `logs/<backend>.log`。
+默认测试完整的掺杂流程：
+
+```text
+base   main/basestru/Li6PS5Cl.cif
+target Li6PS4ClO
+host   S -> dopant O
+生成 3 个候选 -> 单点能筛选 -> 取 Top-1 做弛豫
+```
+
+结果写到 `output/testgpu/`：
+
+- `summary.csv` / `summary.json`：各后端汇总
+- `<backend>/summary.json`、`best_structure.cif`、`ranking.csv`
+- `logs/<backend>.log`：完整运行日志
+
+#### GRACE GPU 环境（可选）
+
+GRACE 使用 TensorFlow，和主环境的 PyTorch CUDA 11.8 栈不是同一套 CUDA。
+主 `.venv` 的 TensorFlow 2.20 需要 CUDA 12.5 + cuDNN 9；直接在主环境里让
+GRACE 用 GPU 容易触发 `DNN library initialization failed`。因此：
+
+- `--device auto` / `--device cpu`：GRACE 强制走 CPU，稳定但较慢
+- `--device cuda`：需要可选的 `.venv-grace`，并使用 CUDA 12 版 TensorFlow
+
+```bash
+uv venv .venv-grace --python 3.10
+uv pip install --python .venv-grace/bin/python -r requirements-grace-gpu.txt
+```
+
+`mlip_env.py` 会自动优先使用 `.venv-grace`；目录不存在时回退到主 `.venv`。
+服务器驱动需要支持 CUDA 12.5；如果只有 CUDA 11.8 驱动，GRACE 建议保持 CPU。
 
 说明：
 
 - `mace` 默认已切换为 MACE-MPA-0 medium；旧的 MACE-MP-0 small 权重仍在
   `models/2023-12-10-mace-128-L0_energy_epoch-249.model`，但不再作为默认。
 - `grace` 首次加载包含 TensorFlow/XLA 初始化，明显慢于后续单点计算；
-  它由 TensorFlow 自动选择设备，`--device` 不会强制 GRACE 使用 CPU/GPU，
-  可查看测试结果中的 `tf_gpu_devices`。
+  `auto/cpu` 走 TensorFlow CPU，`cuda` 才启用 TF GPU。GPU 建议使用
+  可选的 `.venv-grace`，否则主环境可能因 CUDA/cuDNN 版本不匹配报
+  `DNN library initialization failed`。
 - `orb` 使用主 `.venv`；默认加载
   `models/orb-v3-direct-20-omat-20250404.ckpt`，缺失时才尝试下载。
 - `mattersim` 的 5M 权重为 `models/mattersim-v1.0.0-5M.pth`，可用 `--model` 指定。

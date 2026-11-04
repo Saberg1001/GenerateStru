@@ -1,11 +1,11 @@
-"""Interpreter selection for the optional MLIP backends.
+"""可选 MLIP 后端的解释器选择。
 
-A task uses one MLIP backend.  Most backends live in the project ``.venv``;
-MACE needs its own environment because it pins ``e3nn==0.4.4`` while
-MatterSim requires ``e3nn>=0.5.0``.  Orb now shares the main environment,
-whose torch version is >=2.6.  The entry points call
-``ensure_mlip_env`` before loading a model so the whole run happens in the
-interpreter that can actually import the selected backend.
+一次任务只使用一个 MLIP 后端。多数后端位于项目 ``.venv``；
+MACE 需要独立环境，因为它固定 ``e3nn==0.4.4``，而 MatterSim 需要
+``e3nn>=0.5.0``。Orb 现在与主环境共用（主环境 torch >=2.6）。
+GRACE 可以使用可选的 ``.venv-grace``（TensorFlow CUDA 12 栈），
+否则回退主环境并用 CPU 运行 TensorFlow。入口脚本会在加载模型前调用
+``ensure_mlip_env``，确保整次运行都发生在能导入所选后端的解释器中。
 """
 
 from __future__ import annotations
@@ -17,23 +17,23 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python"
 MACE_PYTHON = PROJECT_ROOT / ".venv-mace" / "bin" / "python"
+GRACE_PYTHON = PROJECT_ROOT / ".venv-grace" / "bin" / "python"
 
 MLIP_PYTHON = {
     "mattersim": DEFAULT_PYTHON,
     "chgnet": DEFAULT_PYTHON,
     "sevenn": DEFAULT_PYTHON,
-    "grace": DEFAULT_PYTHON,
+    "grace": GRACE_PYTHON,
     "mace": MACE_PYTHON,
     "orb": DEFAULT_PYTHON,
 }
 
 
 def resolve_mlip_python(mlip, default=None):
-    """Return the interpreter that should run ``mlip``.
+    """返回应该运行 ``mlip`` 的解释器。
 
-    ``MLIP_PYTHON_<NAME>`` overrides the built-in mapping.  If the mapped
-    interpreter does not exist, fall back to ``default`` (or the current
-    interpreter) so the backend can raise a useful missing-package error.
+    ``MLIP_PYTHON_<NAME>`` 可覆盖内置映射。若映射环境不存在，则回退到
+    ``default``（或当前解释器），以便后端抛出更明确的缺少依赖错误。
     """
     fallback = str(default or sys.executable)
     if mlip in (None, "none"):
@@ -50,18 +50,16 @@ def resolve_mlip_python(mlip, default=None):
 
 
 def ensure_mlip_env(mlip) -> None:
-    """Re-exec the current script under the interpreter for ``mlip``.
+    """在 ``mlip`` 对应的解释器下重新执行当前脚本。
 
-    A no-op when the current interpreter is already correct, or for
-    ``mlip='none'`` / ``None``.
+    当前解释器已经正确，或 ``mlip='none'`` / ``None`` 时不做处理。
     """
     if mlip in (None, "none"):
         return
 
     target = resolve_mlip_python(mlip)
-    # Do not use Path.resolve() here: virtualenv ``bin/python`` entries are
-    # usually symlinks to the same base interpreter, so resolving would make
-    # different environments compare equal.
+    # 这里不要用 Path.resolve()：virtualenv 的 ``bin/python`` 通常是指向
+    # 同一个基础解释器的符号链接，解析后会让不同环境被误判为相同。
     if Path(target).absolute() == Path(sys.executable).absolute():
         return
 

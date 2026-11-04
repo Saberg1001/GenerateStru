@@ -1,10 +1,8 @@
-"""Single source of truth for structure-generation parameters.
+"""结构生成参数的唯一来源。
 
-The parameter fields are defined once here.  generate_stru.py builds its
-argparse parser from this class, and batch jobs, Python callers or a future
-frontend can construct the same object.  Execution is deterministic:
-parameters are converted into generate_stru.py CLI arguments; no language model
-is involved.
+参数字段只在这里定义一次。generate_stru.py 从该模型构建 argparse 解析器，
+批处理、Python 调用方或未来前端也可以构造同一个对象。执行过程是确定性的：
+参数最终转换为 generate_stru.py 的命令行参数，不涉及语言模型。
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 _ELEMENT_RE = re.compile(r"^[A-Z][a-z]?$")
 _FORMULA_RE = re.compile(r"^[A-Za-z0-9().]+$")
 
-# Field names that do not map to --<name-with-dashes> on the engine CLI.
+# 不映射到引擎 CLI --<name-with-dashes> 的字段名。
 _CLI_FLAGS = {
     "host_element": "--host",
     "dopant_element": "--dopant",
@@ -33,7 +31,7 @@ _REQUIRED_FIELDS = ("target_formula",)
 
 
 class GenerationParams(BaseModel):
-    """All user-facing parameters for one structure-generation target."""
+    """单个结构生成目标的所有用户参数。"""
 
     base_formula: Optional[str] = Field(
         None,
@@ -335,13 +333,13 @@ class GenerationParams(BaseModel):
         model: Optional[str] = None,
         python_executable: Optional[str] = None,
     ) -> List[str]:
-        """Convert this object into generate_stru.py CLI arguments."""
+        """把当前对象转换为 generate_stru.py 的命令行参数。"""
         command = [python_executable or sys.executable, str(engine_path)]
 
         for name in _REQUIRED_FIELDS:
             command += [self._cli_flag(name), str(getattr(self, name))]
 
-        # Optional fields: booleans become --flag / --no-flag.
+        # 可选字段：布尔值转换为 --flag / --no-flag。
         for name, field in type(self).model_fields.items():
             if name in _REQUIRED_FIELDS or name in {
                 "base_structure",
@@ -389,12 +387,11 @@ def add_engine_arguments(
     parser: argparse.ArgumentParser,
     defaults: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Add GenerationParams fields to an argparse parser.
+    """把 GenerationParams 的字段添加到 argparse 解析器。
 
-    ``defaults`` only overrides CLI defaults where the standalone engine keeps a
-    different historical default (for example n_candidates=10 vs API 200).
-    Field names, types, help, choices and required flags still come from the
-    class.
+    ``defaults`` 只覆盖独立引擎保留的历史默认值（例如 n_candidates=10
+    与 API 默认 200 的差异）。字段名、类型、帮助、选项和必填标记仍来自
+    该参数类。
     """
     defaults = defaults or {}
     for name, field in GenerationParams.model_fields.items():
@@ -405,7 +402,7 @@ def add_engine_arguments(
         }
         if field.is_required():
             kwargs["required"] = True
-            # Required flags have no meaningful default in --help.
+            # 必填参数在 --help 中没有有意义的默认值。
             kwargs["default"] = argparse.SUPPRESS
         else:
             kwargs["default"] = defaults.get(name, field.default)

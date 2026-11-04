@@ -30,8 +30,8 @@ mattersim==1.1.2
 
 # 可选 MLIP 后端（MatterSim 仍是默认）
 # MACE 需要独立的 .venv-mace（e3nn 与 MatterSim 冲突），见 README。
-# GRACE/tensorpotential 由 pyproject.toml 管理；Linux 上若用 pip 安装会
-# 拉取 tensorflow[and-cuda]，无 GPU 时建议直接用 uv sync。
+# GRACE/tensorpotential 由 pyproject.toml 管理；主 .venv 默认走 TF CPU。
+# 需要 TF GPU 时使用可选的 .venv-grace（见 README / requirements-grace-gpu.txt）。
 setuptools<81
 chgnet==0.3.8
 sevenn==0.13.0

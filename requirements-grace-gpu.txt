@@ -1,0 +1,14 @@
+# 可选的 GRACE GPU 环境（TensorFlow CUDA 12 栈）。
+#
+# uv venv .venv-grace --python 3.10
+# uv pip install --python .venv-grace/bin/python -r requirements-grace-gpu.txt
+#
+# 服务器驱动必须支持 TF 2.20 所需的 CUDA 12.5 运行时。
+tensorpotential==0.6.2.1
+tensorflow[and-cuda]==2.20.0
+tf-keras==2.20.1
+numpy==1.26.4
+pymatgen==2024.10.29
+ase==3.25.0
+python-dotenv>=1.0,<2
+mp-api==0.43.0
