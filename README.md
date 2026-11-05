@@ -663,7 +663,7 @@ done_resumed / skipped_resumed
 ```
 
 每次运行结束会自动调用 `summarize_results.py`，同时更新
-`<output_root>/summary.log` 和 `main/print-out-summary.log`。
+`<output_root>/summary.log` 和 `<output_root>/print-out-summary.log`。
 
 ---
 

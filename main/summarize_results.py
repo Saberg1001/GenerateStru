@@ -18,7 +18,7 @@
 用法：
     python summarize_results.py                       # output/lpsc
     python summarize_results.py --root output/experiment
-    python summarize_results.py --root output/lpsc --log print-out-summary.log
+    python summarize_results.py --root output/lpsc --log output/lpsc/print-out-summary.log
     python summarize_results.py --root A --root B     # 多个根目录写到一个文件
 
 日志只包含 ASCII 字符，便于在任何环境查看和传输。
@@ -36,7 +36,7 @@ from typing import Dict, List, Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 DEFAULT_ROOT = PROJECT_ROOT / "output" / "lpsc"
-DEFAULT_LOG = SCRIPT_DIR / "print-out-summary.log"
+DEFAULT_LOG = DEFAULT_ROOT / "print-out-summary.log"
 
 
 def read_json(path: Path) -> Optional[Dict]:
@@ -444,7 +444,7 @@ def main() -> int:
     if args.log and args.log != "-":
         log_path = Path(args.log).expanduser()
         if not log_path.is_absolute():
-            log_path = (SCRIPT_DIR / log_path).resolve()
+            log_path = (PROJECT_ROOT / log_path).resolve()
         log_path.parent.mkdir(parents=True, exist_ok=True)
         mode = "a" if args.append else "w"
         with open(log_path, mode, encoding="utf-8") as handle:

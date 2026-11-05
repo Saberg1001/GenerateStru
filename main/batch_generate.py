@@ -39,7 +39,7 @@ batch_generate.py（本文件）
 4. 写实时日志和机器可读的 progress.csv。
 5. 每次运行结束打印并保存逐目标汇总（candidates / screened / relaxed /
    converged / best energy），写入 <output-root>/summary.log 和
-   main/print-out-summary.log。
+   <output-root>/print-out-summary.log。
 
 日志刻意复用 generate_stru.py 打印的同一批行：
     [BaseStru]       基体结构来源
@@ -2271,9 +2271,9 @@ def main() -> int:
             logger.log(line)
 
         text = "\n".join(summary_lines) + "\n"
-        summary_path = Path(log_path).parent / "summary.log"
+        summary_path = OUTPUT_ROOT / "summary.log"
         summary_path.write_text(text, encoding="utf-8")
-        latest_path = SCRIPT_DIR / "print-out-summary.log"
+        latest_path = OUTPUT_ROOT / "print-out-summary.log"
         latest_path.write_text(text, encoding="utf-8")
         logger.log(f"summary:  {summary_path}")
         logger.log(f"print-out summary: {latest_path}")
