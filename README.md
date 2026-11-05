@@ -4,14 +4,33 @@
 **元素取代、电荷补偿、间隙位点搜索、MLIP（默认 MatterSim）单点能筛选和批量弛豫**，并按能量输出候选结构。
 
 核心入口是 `main/generate_stru.py`：只需要**目标化学式**和**base 材料**（CIF 或化学式），
-host/dopant/补偿元素会从组成变化自动推断，不需要 ID、CSV 或 profile。
+host/dopant/补偿元素会从组成变化自动推断，不需要批量清单或 profile。
+
+**结构生成入口**
 
 | 文件 | 作用 |
 | --- | --- |
-| `main/generate_stru.py` | 单目标入口。给目标化学式 + base 材料即可生成并排序候选。 |
-| `main/batch_generate.py` | 可选的批量/多阶段工具；需要批量清单或 profile 时才使用，不是必需流程。 |
+| `main/generate_stru.py` | 单目标结构生成入口。给目标化学式 + base 材料即可生成并排序候选。 |
+| `main/batch_generate.py` | 结构生成的可选批量/多阶段编排工具；需要批量清单或 profile 时才使用。 |
 
-`order_stru.py`、`summarize_results.py`、PPT 脚本等属于辅助工具，不在本文范围内。
+**共享支撑模块**（不是可执行入口，被结构生成、结构有序化和测试共同依赖）
+
+| 文件 | 作用 |
+| --- | --- |
+| `main/generation_params.py` | 参数模型和 argparse 定义；`generate_stru.py` 的 CLI 参数由它生成。 |
+| `main/potentials.py` | MLIP 后端统一接口（MatterSim / MACE / CHGNet / SevenNet / GRACE / Orb）。 |
+| `main/mlip_env.py` | 按 MLIP 后端切换对应 Python 解释器。 |
+
+数据目录：`main/basestru/` 存放本地基体 CIF。
+
+其他功能按目录分类：
+
+| 目录/文件 | 作用 |
+| --- | --- |
+| `main/structure_ordering/order_stru.py` | 无序→有序结构搜索（含可选的 MLIP 筛选/弛豫）。 |
+| `main/property_calculation/water_stability.py` | 材料在 O2 / CO2 / H2O 气氛中的热力学稳定性计算。 |
+| `main/summarize_results.py` | 批量运行结果汇总（候选、筛选、弛豫、收敛、最低能量）。 |
+| `main/test_mlips.py` | MLIP 后端 CPU/GPU 冒烟测试。 |
 
 ---
 
@@ -120,8 +139,22 @@ uv pip install --python .venv-grace/bin/python -r requirements-grace-gpu.txt
 ```
 
 如果只跑 CPU，不需要 `.venv-grace`；GRACE 会回退主 `.venv` 的 TF CPU。
-`generate_stru.py`、`order_stru.py` 会在启动时按 `--mlip` 自动切换解释器；
-`batch_generate.py` 也会为每个子任务选择对应解释器。默认模型：
+`generate_stru.py`、`structure_ordering/order_stru.py` 会在启动时按 `--mlip` 自动切换解释器；
+`batch_generate.py` 也会为每个子任务选择对应解释器。`--model` 使用通用简称选择具体权重，也可传已存在的权重文件：
+
+```text
+--model default          后端默认（MatterSim 默认 1M）
+--model mattersim-1m     MatterSim 1M
+--model mattersim-5m     MatterSim 5M
+--model mace-mpa-0       MACE-MPA-0 medium（默认 MACE 模型）
+--model chgnet-0.3.0     CHGNet 0.3.0
+--model chgnet-0.2.0     CHGNet 0.2.0
+--model sevennet-0       SevenNet 7net-0
+--model grace-default   GRACE 默认
+--model orb-v3           Orb-v3-direct-20-omat
+```
+
+默认模型：
 
 ```text
 --mlip mattersim  models/mattersim-v1.0.0-1M.pth（本地默认；5M 权重也可用）
@@ -201,7 +234,7 @@ uv pip install --python .venv-grace/bin/python -r requirements-grace-gpu.txt
   `DNN library initialization failed`。
 - `orb` 使用主 `.venv`；默认加载
   `models/orb-v3-direct-20-omat-20250404.ckpt`，缺失时才尝试下载。
-- `mattersim` 的 5M 权重为 `models/mattersim-v1.0.0-5M.pth`，可用 `--model` 指定。
+- `mattersim` 的 5M 权重为 `models/mattersim-v1.0.0-5M.pth`，用 `--model mattersim-5m` 选择。
 
 ---
 
@@ -216,10 +249,15 @@ GenerateStru/
 ├── profiles/                # 项目配置（JSON）
 ├── models/                  # MLIP 权重（Git LFS）
 ├── main/
-│   ├── generate_stru.py
+│   ├── generate_stru.py     # 单目标结构生成入口
+│   ├── batch_generate.py    # 批量/多阶段结构生成
 │   ├── generation_params.py # 用户参数统一定义
 │   ├── potentials.py        # MLIP 后端接口（MatterSim / MACE / CHGNet / SevenNet / GRACE / Orb）
-│   ├── batch_generate.py
+│   ├── mlip_env.py          # MLIP 解释器选择
+│   ├── structure_ordering/  # 无序→有序结构搜索
+│   ├── property_calculation/ # 性质计算（气氛稳定性）
+│   ├── summarize_results.py # 批量结果汇总
+│   ├── test_mlips.py        # MLIP 冒烟测试
 │   └── basestru/            # 本地基体 CIF
 └── output/                  # 结果
 ```
@@ -231,76 +269,131 @@ GenerateStru/
 ### 4.1 化学式清单（仅批量模式）
 
 > 单目标直接使用 `generate_stru.py --target-formula ... --base-structure ...`，
-> 不需要下面的 ID/TSV/profile。只有可选的 `batch_generate.py` 才读取化学式清单。
+> 不需要下面的 TSV/profile。只有可选的 `batch_generate.py` 才读取化学式清单。
 
 文件扩展名可以是 `.csv`，但当前按 **Tab 分隔**读取，列名固定为：
 
+任务以**目标化学式**作为唯一追踪键，`progress.csv`、日志文件名、`--only` 和
+`--resume` 都使用化学式。
+
 | 列 | 必填 | 说明 |
 | --- | --- | --- |
-| `ID` | 是 | 任务 ID，例如 `exp_001` |
 | `化学式` | 是 | 目标化学式，例如 `Li5.7PS4.7Cl1.3` |
-| `base` | 是 | 父体族标签，需要能在 profile 的 `parent_library` 中找到 |
+| `base` | 是 | 母体化学式，例如 `Li6PS5Cl` |
 | `推荐化学式` | 否 | 配合 `--use-recommended` 使用，非空时优先于 `化学式` |
 
-示例：
+最小示例：
 
 ```text
-ID	化学式	base	推荐化学式
-exp_001	Li5.7PS4.7Cl1.3	LPSC
-exp_002	Li5.5PS4.5Cl1.5	LPSC
+化学式	base
+Li5.7PS4.7Cl1.3	Li6PS5Cl
+Li5.5PS4.5Cl1.5	Li6PS5Cl
 ```
+
+旧的 `ID` 列仍可保留，但会被忽略。化学式必须唯一；重复行默认只保留第一次出现，
+使用 `--keep-duplicates` 会直接报错。
 
 化学式支持小数下标和括号，例如 `Li10Ge(PS6)2`、`Li9.54Si1.74P1.44S11.7Br0.3`。
 
 ### 4.2 通用 profile
 
-`profiles/default.json` 是不含项目特有配置的通用 profile，直接使用内置父体库：
+`profiles/default.json` 现在是**完整可调参数模板**，实际用户通常只需要改这一份文件。
+profile 支持 `//` 和 `/* */` 注释（JSONC），可以直接在字段后写说明。所有运行默认值
+都放在 `defaults` 中：
 
 ```json
 {
-  "csv": "formula/experiment.csv",
-  "output_root": "output/experiment",
+  "input": "formula/LPSC-exp.tsv",
+  "output_root": "output/LPSC-exp",
+  "log": null,
+  "require_local_base": false,
+  "label": null,
   "defaults": {
-    "no_mp": true,
-    "adaptive_budget": true,
     "n_candidates": 200,
     "n_relax": 10,
     "fmax": 0.05,
     "relax_steps": 1000,
     "relax_optimizer": "FIRE",
+    "relax_cell": true,
+    "mlip": "mattersim",
+    "model": null,
     "device": "auto",
+    "seed": 1234,
+    "no_mp": false,
+    "host_site_filter": null,
+    "s_halogen_filter": "free-anion-prefer",
+    "host_wyckoff": null,
+    "host_framework_element": "P,Si,Ge,Sn,As,Sb",
+    "host_framework_cutoff": 3.0,
+    "substitution_sampler": "random",
     "max_supercell_atoms": 2000,
-    "min_formula_units": 100
+    "min_formula_units": 0,
+    "allow_stoichiometry_approximation": true,
+    "stoichiometry_tolerance": 0.03,
+    "n_samples": 30000,
+    "min_distance": 1.8,
+    "min_site_site_distance": 2.0,
+    "candidate_pool_size": 200,
+    "screen_batch_size": 8,
+    "relax_natoms_per_batch": 128,
+    "relax_chunk_size": 4,
+    "relax_timeout": 0.0,
+    "use_basestru": true,
+    "basestru_dir": null
   }
 }
 ```
 
-项目需要特殊父体或本地基体约束时，再在 profile 中增加对应字段：
-
-```json
-{
-  "label": ["LPSC"],
-  "require_local_base": true,
-  "parent_library": {
-    "LPSC": ["Li6PS5Cl", "Li5.4PS4.4Cl1.6", "Li5.5PS4.5Cl1.5"]
-  },
-  "known_bases": ["Li6PS5Cl", "Li5.4PS4.4Cl1.6"]
-}
-```
-
-字段说明：
+批量级字段：
 
 | 字段 | 说明 |
 | --- | --- |
-| `csv` | 输入清单，相对项目根目录 |
+| `input` | TSV 输入清单，相对项目根目录 |
+| `tasks` | 内联任务列表，每项为 `{"formula": "...", "base": "..."}`；提供后可省略 `input` |
 | `output_root` | 输出根目录，相对项目根目录 |
-| `require_local_base` | 为 `true` 时，父体必须来自本地 CIF 或同批次已生成的任务 |
-| `parent_library` | 每个 `base` 标签可选的父体列表，按顺序尝试；不写则使用内置库 |
-| `known_bases` | 即使不在清单中也可以作为起点的稳定父体；不写则使用内置集合 |
-| `label` | 只运行指定 base 标签 |
-| `defaults` | 覆盖命令行默认值，包括 `adaptive_budget` |
+| `log` | 实时日志路径；`null` 表示使用 `<output_root>/run.log` |
+| `require_local_base` | 父体必须来自本地 CIF 或同批次已生成任务 |
+| `label` | 只运行指定 base 化学式；`null` 表示不过滤 |
 
-命令行参数优先级高于 profile。
+`defaults` 字段：
+
+| 分组 | 字段 |
+| --- | --- |
+| 候选与筛选 | `n_candidates`、`n_relax`、`adaptive_budget` |
+| 弛豫 | `fmax`、`relax_steps`、`relax_optimizer`、`relax_cell`、`relax_timeout`、`screen_batch_size`、`relax_natoms_per_batch`、`relax_chunk_size` |
+| MLIP | `mlip`、`model`、`device` |
+| 超胞/组成 | `max_supercell_atoms`、`min_formula_units`、`allow_stoichiometry_approximation`、`stoichiometry_tolerance` |
+| 位点选择 | `host_wyckoff`、`host_site_filter`、`s_halogen_filter`、`host_framework_element`、`host_framework_cutoff`、`substitution_sampler` |
+| 间隙采样 | `n_samples`、`min_distance`、`min_site_site_distance`、`candidate_pool_size` |
+| 基体/随机 | `use_basestru`、`basestru_dir`、`seed` |
+| 其他 | `no_mp` |
+
+注意：
+
+- `host_wyckoff` 是全局参数，会传给每个阶段；多阶段中不同 host 元素可能不适用。
+- `scaling`、`keep_cell`、`supercell_multiplier` 由批量规划器自动管理，不放在 profile。
+- `host`、`dopant` 由规划器推断；`target_formula`、`base_formula` 来自 `input` 或 profile 的 `tasks`。
+- `tasks` 与 `input` 同时存在时，命令行显式 `--csv` 优先，否则使用 `tasks`。
+- `adaptive_budget` 默认关闭，所有阶段使用固定值；需要按阶段/原子数自动缩放时加 `--adaptive-budget`。
+- 命令行参数优先级高于 profile。
+
+只用一个自包含 profile 运行：
+
+```bash
+uv run main/batch_generate.py --profile profiles/my_run.json
+```
+
+```json
+{
+  "output_root": "output/my_run",
+  "tasks": [
+    { "formula": "Li5.7PS4.7Cl1.3", "base": "Li6PS5Cl" },
+    { "formula": "Li5.5PS4.5Cl1.5", "base": "Li6PS5Cl" }
+  ]
+}
+```
+
+清单的 `base` 必须是具体母体化学式；profile 里的 `label` 过滤也要与清单中的值一致，否则任务会被过滤掉。
 
 ### 4.3 基体来源
 
@@ -334,7 +427,7 @@ output_local/
 
 ### 5.1 单目标：目标化学式 + base 材料
 
-最简单的用法，不需要 ID、CSV、profile，也不需要显式写 host/dopant：
+最简单的用法，不需要批量清单或 profile，也不需要显式写 host/dopant：
 
 ```bash
 uv run main/generate_stru.py \
@@ -352,7 +445,9 @@ uv run main/generate_stru.py \
 ### 5.2 查看批量规划，不运行
 
 ```bash
-uv run main/batch_generate.py --profile profiles/default.json --dry-run
+uv run main/batch_generate.py \
+  --profile profiles/default.json \
+  --dry-run
 ```
 
 输出每个任务的父体、阶段数和阶段详情，并写出 `plan.csv`。`--list` 行为类似。
@@ -360,7 +455,8 @@ uv run main/batch_generate.py --profile profiles/default.json --dry-run
 ### 5.3 跑全部任务
 
 ```bash
-uv run main/batch_generate.py --profile profiles/default.json
+uv run main/batch_generate.py \
+  --profile profiles/default.json
 ```
 
 ### 5.4 只跑指定任务
@@ -368,17 +464,17 @@ uv run main/batch_generate.py --profile profiles/default.json
 ```bash
 uv run main/batch_generate.py \
   --profile profiles/default.json \
-  --only exp_001 exp_011
+  --only Li5.7PS4.7Cl1.3 Li5.5PS4.5Cl1.5
 ```
 
-`--only` 接受 ID 或化学式。
+`--only` 接受目标化学式。
 
 ### 5.5 断点续跑
 
 ```bash
 uv run main/batch_generate.py \
   --profile profiles/default.json \
-  --only exp_001 \
+  --only Li5.7PS4.7Cl1.3 \
   --resume
 ```
 
@@ -386,21 +482,8 @@ uv run main/batch_generate.py \
 `--retry-skipped` 可重试之前被跳过的任务。
 
 每个非 dry-run 运行都会更新 `output_root/progress.csv`；`--dry-run` / `--list`
-只写 `plan.csv`，不写 `progress.csv`。`progress.csv` 现在按任务 ID 合并，
+只写 `plan.csv`，不写 `progress.csv`。`progress.csv` 按目标化学式合并，
 `--only` 部分运行不会删除其他任务的历史记录。
-
-LPSC-exp 有两套 profile：
-
-- `profiles/lpsc.json`：复现旧运行（`adaptive_budget=false`、`min_formula_units=0`、`free-anion`）
-- `profiles/lpsc_latest.json`：使用当前默认策略（自适应预算、`min_formula_units=100`、`free-anion-prefer`）
-
-```bash
-# 旧结果续算/复现
-uv run main/batch_generate.py --profile profiles/lpsc.json --resume
-
-# 用最新脚本重新计算
-uv run main/batch_generate.py --profile profiles/lpsc_latest.json --device cuda
-```
 
 ### 5.6 CPU 冒烟测试
 
@@ -430,10 +513,14 @@ uv run main/generate_stru.py \
 
 ```bash
 # 报告仍然缺少哪些基体，以及依赖它们的任务
-uv run main/batch_generate.py --profile profiles/default.json --check-bases
+uv run main/batch_generate.py \
+  --profile profiles/default.json \
+  --check-bases
 
 # 把 output*/<formula>/best_structure.cif 复制到 main/basestru/
-uv run main/batch_generate.py --profile profiles/default.json --sync-bases
+uv run main/batch_generate.py \
+  --profile profiles/default.json \
+  --sync-bases
 ```
 
 `--sync-bases` 只复制 `basestru/` 中尚不存在的文件，不会覆盖已有基体。
@@ -445,25 +532,22 @@ uv run main/batch_generate.py --profile profiles/default.json --sync-bases
 ### 6.1 任务加载与过滤
 
 1. 按 Tab 读取清单；
-2. 用 `--label` 过滤 `base` 标签；
+2. 用 `--label` 过滤 `base` 化学式；
 3. 用 `--only` / `--limit` 过滤任务；
-4. 默认按化学式去重，只保留第一次出现的行（`--keep-duplicates` 可关闭）；
+4. 按化学式去重，只保留第一次出现的行；化学式是唯一追踪键，重复行无法单独追踪；
 5. 按依赖关系排序：如果某个任务的父体也是本批次的目标，先跑父体任务。
 
 ### 6.2 父体选择
 
-对每个目标，依次尝试 profile 中的父体（未指定时使用内置父体库）：
+对每个目标，`base` 必须是具体母体化学式，规划器只尝试这一个母体。
 
 1. 找到能同时平衡 parent/target 价态的模型；
 2. 要求 target 电荷守恒；
 3. 找到一条 `host → dopant` 的取代路径；
 4. 要求最终 Li 数与 target 一致。
 
-在候选父体中选择：
-
-- 阶段数最少；
-- 本地已有 CIF 的优先；
-- 各阶段电荷偏差之和最小。
+规划器对这条路径做深度优先搜索：每步优先尝试取代量最大的 `host → dopant` 组合，
+返回第一条能到达目标且最终 Li 数一致的路径（最多 4 个阶段）。
 
 如果目标组成无法通过「取代 + Li 补偿」得到，任务会被标记为 `skipped` 并记录原因，
 不会静默修改目标化学式。
@@ -479,19 +563,19 @@ parent → intermediate → ... → target
 关键点是 **整条路径只扩胞一次**：
 
 1. 根据所有阶段的分母计算体积倍数的最小公倍数；
-2. 再乘以整数因子，使超胞至少包含 `--min-formula-units` 个 f.u.（默认 100）；
+2. 默认 `--min-formula-units 0`，不做额外放大；设置后才乘以整数因子，使超胞至少包含该数量的 f.u.；
 3. 阶段 1 用 `--supercell-multiplier` 扩胞；
 4. 后续阶段使用 `--scaling 1,1,1 --keep-cell` 保持同一胞大小。
 
-这样每个阶段的组成都能整数化，且不同阶段/目标之间的胞大小一致，能量更可比。
+这样每个阶段的组成都能整数化；设置 `--min-formula-units` 后，不同阶段/目标的胞大小还会更一致，能量更可比。若最小精确倍数超过 `--max-supercell-atoms`，批量会改用预算内最大倍数，由引擎做有理逼近并报告组成偏差；偏差超过 `stoichiometry_tolerance` 时任务失败。
 
 如果所需超胞超过 `--max-supercell-atoms`（默认 2000），任务在规划阶段就会被拒绝，
 避免跑完阶段 1 才失败。
 
 ### 6.4 自适应阶段预算
 
-默认开启 `--adaptive-budget`。批量模式会在调用引擎前，根据 **超胞原子数** 和
-**当前阶段位置** 调整每个阶段的参数：
+默认关闭 `--adaptive-budget`，批量模式使用固定的 `n_candidates` / `n_relax` /
+`relax_steps`。开启后会在调用引擎前，根据 **超胞原子数** 和 **当前阶段位置** 调整每个阶段的参数：
 
 - 超胞越小、阶段越靠前：筛选范围更宽，弛豫候选更多；
 - 超胞越大、阶段越靠后：减少 `n_relax`，增加 `relax_steps`。
@@ -529,7 +613,7 @@ parent → intermediate → ... → target
 | 3 阶段、约 1000 原子，阶段 3 | 120 | 3 | 1500 |
 
 自适应后的 `n_relax` 通常最低为 3（且不超过 `n_candidates`）。显式传入的 `--n-candidates`、`--n-relax`、
-`--relax-steps` 会覆盖对应参数的自动调整；`--no-adaptive-budget` 可关闭全部自适应。实际采用的预算会写进 `run.log` 的
+`--relax-steps` 会覆盖对应参数的自动调整；默认不开启自适应。实际采用的预算会写进 `run.log` 的
 `budget:` 行。
 
 ### 6.5 调用引擎
@@ -568,6 +652,8 @@ candidate_count, screened_count, selected_for_relaxation,
 relaxed_count, converged_count, best_energy_per_atom_ev,
 best_converged, output_dir, error, elapsed_s
 ```
+
+其中 `id` 与 `formula` 相同，保留该列只为兼容旧文件；任务匹配以 `formula` 为准。
 
 任务状态包括：
 
@@ -637,7 +723,7 @@ done_resumed / skipped_resumed
 
 ### 7.5 MLIP 筛选与弛豫
 
-- 后端：`--mlip mattersim`（默认）/ `mace` / `chgnet` / `sevenn` / `grace` / `orb` / `none`（只生成结构）；
+- 后端：`--mlip mattersim`（默认）/ `mace` / `chgnet` / `sevenn` / `grace` / `orb` / `none`（只生成结构，不筛选、不弛豫）；
 - `mace` 自动使用 `.venv-mace`，其余后端（含 `orb`）使用 `.venv`；
 - 筛选：批量单点能，按 `--screen-batch-size` 分块，默认 8；
 - 弛豫：取筛选能量最低的 `--n-relax` 个候选，默认 `min(n_candidates, 20)`；
@@ -672,15 +758,18 @@ output/<project>/
 ├── progress.csv
 ├── run.log
 ├── run_raw/
-│   └── <task_id>_stage01.log
+│   └── <化学式>_stage01.log
 ├── summary.log
-├── <target formula>/
-│   └── ...（最终阶段的完整引擎输出）
+├── <化学式>/
+│   ├── ...（最终阶段的完整引擎输出）
+│   └── error.txt（仅任务失败时生成，含原因和 traceback）
 └── _stages/
-    └── <task_id>/
+    └── <化学式>/
         └── 01_<intermediate formula>/
             └── ...（中间阶段输出）
 ```
+
+任务失败时，对应任务目录会写 `error.txt`，包含 `task/formula/base`、失败原因、日志路径和 traceback。
 
 ### 8.2 单目标输出
 
@@ -725,19 +814,19 @@ uv run main/batch_generate.py --profile profiles/default.json --dry-run
 uv run main/batch_generate.py --profile profiles/default.json
 
 # 指定任务 + 续跑
-uv run main/batch_generate.py --profile profiles/default.json --only exp_001 --resume
+uv run main/batch_generate.py --profile profiles/default.json --only Li5.7PS4.7Cl1.3 --resume
 
-# 指定 base 标签
-uv run main/batch_generate.py --profile profiles/default.json --label LPSC
+# 指定 base 化学式（需与清单中的值一致）
+uv run main/batch_generate.py --profile profiles/default.json --label Li6PS5Cl
 
 # 限制前 5 个
 uv run main/batch_generate.py --profile profiles/default.json --limit 5
 
-# 关闭自适应预算，所有阶段使用固定参数
-uv run main/batch_generate.py --profile profiles/default.json --no-adaptive-budget
+# 开启自适应预算（默认关闭，所有阶段使用固定参数）
+uv run main/batch_generate.py --profile profiles/default.json --adaptive-budget
 
-# 允许回退 Materials Project
-MP_API_KEY=... uv run main/batch_generate.py --profile profiles/default.json --allow-mp
+# 禁止回退 Materials Project（默认允许回退）
+uv run main/batch_generate.py --profile profiles/default.json --no-mp
 
 # 检查基体
 uv run main/batch_generate.py --profile profiles/default.json --check-bases
@@ -760,8 +849,6 @@ uv run main/generate_stru.py \
 只生成结构、不做 MLIP 计算：
 
 ```bash
-uv run main/generate_stru.py ... --no-relax
-# 或显式选择关闭后端
 uv run main/generate_stru.py ... --mlip none
 ```
 
@@ -778,19 +865,20 @@ Materials Project 是云端 API，不需要安装本地数据库；`mp-api` 只�
 2. 设置 `MP_API_KEY`（https://materialsproject.org/api）：项目根目录的 `.env` 会自动加载，
    也可以直接 `export MP_API_KEY=...`；`.env` 已被 Git 忽略，服务器上需要单独创建或
    复制，不要提交到仓库；
-3. 批量模式默认 `no_mp=true`，需要加 `--allow-mp` 才允许回退；
+3. 批量模式默认允许回退 MP（`no_mp=false`），加 `--no-mp` 可禁止；
 4. 单目标引擎默认会自动回退 MP；想强制走 MP 可加 `--no-use-basestru`。
 
 ### 任务被标记为 SKIPPED
 
 常见原因：
 
-- `base` 标签没有在 profile 中配置父体；
+- `base` 不是可解析的母体化学式，或含不支持的元素；
 - target 电荷不守恒；
 - 找不到合法的 `host → dopant` 取代路径；
 - 非掺杂元素与父体不一致；
-- 重复化学式；
-- 目标等于父体，但父体既没有本地 CIF，也不在 `known_bases` 中。
+
+化学式重复时默认只保留第一次出现的行，不会进入 SKIPPED 列表；加
+`--keep-duplicates` 会直接报错。
 
 具体原因见 `plan.csv` 的 `error` 列和 `run.log`。
 
@@ -815,13 +903,13 @@ Materials Project 是云端 API，不需要安装本地数据库；`mp-api` 只�
 
 ### 日志中只有 `[Screen]` 没有 `[Relax]`
 
-说明筛选阶段还没结束，或者 `--no-relax` 关闭了 ML 流程。批量模式下可以查看
+说明筛选阶段还没结束，或者 `--mlip none` 关闭了 ML 流程。批量模式下可以查看
 `run_raw/<task>_stage01.log` 的完整输出。
 
 ### 结果目录冲突
 
-默认会按化学式去重。确实需要跑重复组成时加 `--keep-duplicates`，但输出目录会冲突，
-需要自行调整 `--output-root`。
+默认会按化学式去重。化学式现在是唯一追踪键，重复组成无法单独追踪；加
+`--keep-duplicates` 会直接报错，请合并重复行。
 
 ---
 
@@ -829,23 +917,29 @@ Materials Project 是云端 API，不需要安装本地数据库；`mp-api` 只�
 
 - 当前清单按 Tab 分隔读取，不解析逗号分隔的 CSV。
 - 每个阶段只支持一种 `host → dopant` 取代；复杂组成会被拆成多个阶段。
-- 电荷平衡依赖内置价态表，特殊氧化态体系可能无法规划。
+- 电荷平衡优先使用项目内置价态，再尝试 pymatgen 的常见价态；仍无法平衡时会跳过。
 - 几何间隙搜索是随机采样，不保证找到所有空隙位点。
 - MatterSim 能量用于相对排序，不等同于 DFT 形成能。
-- 自适应预算基于原子数和阶段位置的经验规则，不是实际性能模型；可用
-  `--no-adaptive-budget` 或显式参数固定预算。
+- 自适应预算默认关闭；开启后基于原子数和阶段位置的经验规则缩放，不是实际性能模型
+  （`--adaptive-budget`）。
+- profile 中的引擎参数是全局的，不能按目标或按阶段分别设置；需要这种粒度时
+  要扩展 TSV 列或直接逐阶段调用 `generate_stru.py`。
 - 批量任务是串行的，不会自动并行；GPU 利用率主要来自单个任务的批量化筛选/弛豫。
 
 
 ---
 
-## 12. 统一参数入口
+## 12. 参数分层
 
-用户参数集中定义在 `main/generation_params.py` 的 `GenerationParams`。它同时用于：
+用户日常只需要改 `profiles/default.json`。代码内部的分层是：
 
-- 生成 `generate_stru.py` 的 argparse 参数；
-- 生成传给引擎的 CLI 参数；
-- 后续批量脚本、Web 后端或前端直接构造请求对象。
+| 层 | 位置 | 作用 |
+| --- | --- | --- |
+| 用户配置 | `profiles/default.json` | 批量输入/输出、父体库、所有运行默认值 |
+| 批量调度 | `main/batch_generate.py` | 读取 profile、规划阶段、拼 `generate_stru.py` 命令 |
+| 引擎参数模型 | `main/generation_params.py` | 定义 `generate_stru.py` 的参数类型、校验和 CLI |
+
+`GenerationParams` 仍然可以用于 Python 调用：
 
 ```python
 from main.generation_params import GenerationParams
@@ -860,4 +954,12 @@ params = GenerationParams(
 )
 ```
 
-新增参数时只改 `GenerationParams` 一处，CLI 和后续调用方同步生效。
+新增一个**引擎参数**时：
+
+1. 在 `GenerationParams` 增加字段；
+2. 如果批量也要支持，把它加入 `BATCH_ENGINE_FIELDS`；
+3. 在 `build_command()` 中转发给子进程；
+4. 在 `profiles/default.json` 增加默认值；
+5. 更新 README。
+
+新增一个**批量专用参数**时，只需要改 `batch_generate.py` 的 parser、profile 白名单和 profile 模板。

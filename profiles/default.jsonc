@@ -1,0 +1,21 @@
+{
+  "input": "formula/test.tsv",               // 批量输入清单（TSV，Tab 分隔）
+  "tasks": null,                                 // 内联任务：[{formula, base}]；提供且未给 --csv 时替代 input
+  "output_root": "output/test-mattersim",              // 输出根目录
+  "log": "output/test-mattersim/run.log",                                   // 实时日志路径；null = <output_root>/run.log
+  "defaults": {
+    "n_candidates": 200,                         // 生成并做单点能筛选的候选数上限
+    "n_relax": 10,                               // 单点能筛选后实际做弛豫的候选数
+    "fmax": 0.05,                                // 弛豫收敛力阈值，eV/Å
+    "relax_steps": 1000,                         // 弛豫最大步数
+    "relax_cell": true,                          // 弛豫时是否优化晶胞
+    "mlip": "mattersim",                         // mattersim / mace / chgnet / sevenn / grace / orb；none = 只生成结构
+    // model 可选简称（不写 = 后端默认；也可填已存在的权重文件路径）：
+    // default / mattersim-1m / mattersim-5m / mace-mpa-0 / chgnet-0.3.0 /
+    // chgnet-0.2.0 / sevennet-0 / grace-default / orb-v3
+    "model": "default",
+    "device": "auto", // device：auto = 优先 cuda，其次cpu；cuda = NVIDIA GPU；cpu = CPU
+    "substitution_sampler": "random",            // greedy = 尽量分散；random = 均匀随机
+    "max_supercell_atoms": 2000                 // 超胞原子数预算
+  }
+}

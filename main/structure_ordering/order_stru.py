@@ -27,7 +27,7 @@
 
 示例（复现 outputs/LSWO-ordered）：
 
-python main/order_stru.py \
+python main/structure_ordering/order_stru.py \
     --input /tmp/LSWO-input/LSWO.cif \
     --num-candidates 200 \
     --n-relax 20 \
@@ -35,7 +35,7 @@ python main/order_stru.py \
 
 或者批量处理一个目录：
 
-python main/order_stru.py \
+python main/structure_ordering/order_stru.py \
     --input OBELIX/cifs \
     --num-candidates 10 \
     --keep-top 1 \
@@ -67,23 +67,26 @@ from pymatgen.core import Composition, Element, Structure
 from pymatgen.io.cif import CifParser
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
-# 复用 generate_stru.py 的 MatterSim 漏斗与落盘工具，避免重复实现。
-# 优先使用相对导入：作为 package（main.order_stru）导入时可以和
-# main.generate_stru 共享同一个模块实例；否则两个模块名会各自加载一份，
-# MatterSimUnavailable 之类的异常类型会不相等，环境级失败的判定就会失效。
+# 复用 main/generate_stru.py 的 MatterSim 漏斗与落盘工具，避免重复实现。
+# 统一按 main.generate_stru 导入，保证脚本方式和 package 方式共享同一个
+# 模块实例；否则两个模块名会各自加载一份，MatterSimUnavailable 之类的
+# 异常类型会不相等，环境级失败的判定就会失效。
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+MAIN_DIR = SCRIPT_DIR.parent
+PROJECT_ROOT = MAIN_DIR.parent
+for _path in (str(PROJECT_ROOT), str(MAIN_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 try:
-    from . import generate_stru as _shared
-except ImportError:  # 直接以脚本方式运行：python main/order_stru.py
+    from main import generate_stru as _shared
+except ImportError:  # 以 main/structure_ordering 作为顶层路径运行时
     import generate_stru as _shared
 
 try:
-    from mlip_env import ensure_mlip_env
-except ImportError:  # imported as main.order_stru
     from main.mlip_env import ensure_mlip_env
+except ImportError:
+    from mlip_env import ensure_mlip_env
 
 MattersimUnavailable = _shared.MattersimUnavailable
 best_diagonal_scaling = _shared.best_diagonal_scaling

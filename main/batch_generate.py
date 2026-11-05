@@ -20,20 +20,20 @@ batch_generate.py（本文件）
 
 主要流程
 --------
-1. 读取化学式清单（ID、化学式、base[, 推荐化学式]）。
+1. 读取化学式清单；以目标化学式作为唯一追踪键，base 为必填的母体化学式。
 2. 为每个目标规划一个或多个单取代阶段：
    parent -> intermediate -> ... -> target。
    每个阶段都是一次合法的 host -> dopant 取代，Li 作为电荷补偿元素。
-   超胞每个目标只扩一次：体积倍数是所有阶段分母的最小公倍数，再放大到
-   至少 --min-formula-units（默认 100）个 f.u.，通过 stage 1 的
-   --supercell-multiplier 应用。后续阶段用 --scaling 1,1,1 --keep-cell
-   保持同一胞，保证每一步组成都是整数。所需胞超过 --max-supercell-atoms
-   的目标会在规划阶段被拒绝。
-3. 逐阶段调用 generate_stru.py，并使用逐阶段自适应的
+   超胞每个目标只扩一次：体积倍数是所有阶段分母的最小公倍数。
+   默认不再额外放大（--min-formula-units 0），只受 --max-supercell-atoms
+   上限约束；通过 stage 1 的 --supercell-multiplier 应用。后续阶段用
+   --scaling 1,1,1 --keep-cell 保持同一胞，保证每一步组成都是整数。
+   精确整数化超出原子预算时，退到预算允许的最大倍数，由引擎做有理逼近
+   并显式报告组成偏差。
+3. 逐阶段调用 generate_stru.py，默认使用固定的
    --n-candidates / --n-relax / --relax-steps；默认参数为
    --fmax 0.05 --relax-optimizer FIRE --device auto。
-   小/早期阶段筛选更宽、弛豫更多；大/后期阶段弛豫更少但步数更多。
-   显式传入的 --n-candidates / --n-relax / --relax-steps 保持不变。
+   可选 --adaptive-budget 会按阶段位置和超胞大小自动缩放这三项。
    最终阶段写入 <output-root>/<target formula>/，中间阶段写入
    <output-root>/_stages/。
 4. 写实时日志和机器可读的 progress.csv。
@@ -51,13 +51,13 @@ batch_generate.py（本文件）
 
 Profile
 -------
-profiles/default.json 是通用 profile：输入 TSV、输出根目录和运行默认值。
-内置 parent library 覆盖常见材料体系。项目专用 profile 可以增加
-label / parent_library / known_bases / require_local_base，而无需修改本脚本：
+profiles/default.json 是完整模板：输入 TSV、输出根目录、批量配置和全部
+可转发的引擎默认值。项目专用 profile 可以覆盖 label / require_local_base /
+tasks，而无需修改本脚本：
 
-    profiles/default.json  {"csv": "formula/experiment.csv",
-                            "output_root": "output/experiment",
-                            "defaults": {"no_mp": true, ...}}
+    profiles/default.json  {"input": "formula/LPSC-exp.tsv",
+                            "output_root": "output/LPSC-exp",
+                            "defaults": {"no_mp": false, ...}}
 
     python batch_generate.py --profile profiles/default.json
     python batch_generate.py --profile profiles/default.json --check-bases
@@ -76,16 +76,15 @@ label / parent_library / known_bases / require_local_base，而无需修改本�
 
     # 只运行指定任务，并从之前的 checkpoint 续跑
     /home/ziyiguo/project/mattergen/.venv/bin/python \
-        batch_generate.py --only exp_001 exp_011 --resume
+        batch_generate.py --only Li5.7PS4.7Cl1.3 Li5.5PS4.5Cl1.5 --resume
 
     # 在另一个终端跟踪日志
-    tail -f output/experiment/run.log
+    tail -f output/LPSC-exp/run.log
 
 说明
 ----
-* 规划器把 "base" 列当作 family 标签。一个 family 可以有多个具体 parent
-  （例如 LPSC -> Li6PS5Cl、Li5.4PS4.4Cl1.6、Li5.5AsS4.5Br1.5 等）。
-  它优先选择阶段更少且已有本地 CIF 的 parent。
+* 规划器要求 "base" 列是具体母体化学式（例如 Li6PS5Cl），不再接受
+  族标签。它优先选择阶段更少且已有本地 CIF 的母体。
 * 本地 parent CIF 会在 basestru/、output/、output_local/、profile 输出根目录
   及其 _stages/ 中查找。找不到时，除非指定 --no-mp，否则允许
   generate_stru.py 回退到 Materials Project。
@@ -110,6 +109,7 @@ import time
 import traceback
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -118,20 +118,23 @@ try:
 except ImportError:  # imported as main.batch_generate
     from main.mlip_env import resolve_mlip_python
 
+try:
+    from potentials import validate_model_choice, validate_model_for_mlip
+except ImportError:  # imported as main.batch_generate
+    from main.potentials import validate_model_choice, validate_model_for_mlip
+
+try:
+    from generation_params import add_engine_arguments, parse_model_choice
+except ImportError:  # imported as main.batch_generate
+    from main.generation_params import add_engine_arguments, parse_model_choice
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 GENERATE = SCRIPT_DIR / "generate_stru.py"
 # 数据目录都在项目根目录（main 的上一级），与脚本分开
-DEFAULT_CSV = PROJECT_ROOT / "formula" / "experiment.csv"
+DEFAULT_CSV = PROJECT_ROOT / "formula" / "LPSC-exp.tsv"
 BASESTRU_DIR = SCRIPT_DIR / "basestru"
-OUTPUT_ROOT = PROJECT_ROOT / "output" / "experiment"
-
-MODEL_PATH = Path(
-    os.environ.get(
-        "MATTERSIM_MODEL",
-        str(PROJECT_ROOT / "models" / "mattersim-v1.0.0-1M.pth"),
-    )
-)
+OUTPUT_ROOT = PROJECT_ROOT / "output" / "LPSC-exp"
 
 N_CANDIDATES = 200
 N_RELAX = 10
@@ -142,73 +145,47 @@ MLIP = "mattersim"
 DEVICE = "auto"
 S_HALOGEN_FILTER = "free-anion-prefer"
 
+# 批量入口额外开放给 profile/CLI 的引擎参数。这些字段不在 batch 自己的
+# 固定参数列表里，但会原样转发给每个 generate_stru.py 子进程。
+BATCH_ENGINE_FIELDS = (
+    "host_wyckoff",
+    "host_framework_element",
+    "host_framework_cutoff",
+    "substitution_sampler",
+    "basestru_dir",
+    "use_basestru",
+    "allow_stoichiometry_approximation",
+    "stoichiometry_tolerance",
+    "n_samples",
+    "min_distance",
+    "min_site_site_distance",
+    "candidate_pool_size",
+    "seed",
+    "relax_cell",
+    "screen_batch_size",
+    "relax_natoms_per_batch",
+    "relax_chunk_size",
+    "relax_timeout",
+)
+
+# 批量模式的引擎默认值与单目标引擎略有不同：保留既有批量行为。
+BATCH_ENGINE_DEFAULTS = {
+    "host_framework_element": "P,Si,Ge,Sn,As,Sb",
+    "substitution_sampler": "random",
+}
+
 # 自适应阶段预算：小/早期阶段筛选更宽、弛豫更多；大/后期阶段弛豫更少但步数更多。
 ADAPTIVE_ATOM_SMALL = 200
 ADAPTIVE_ATOM_LARGE = 800
 ADAPTIVE_N_RELAX_MIN = 3
 
-# 每个 family 标签的候选 parent；规划器会按组成去重并按此顺序尝试。
-PARENT_LIBRARY: Dict[str, List[str]] = {
-    "LPSC": [
-        "Li6PS5Cl",
-        "Li5.4PS4.4Cl1.6",
-        "Li5.4PS4.4Cl1Br0.6",
-        "Li5.5PS4.5Cl1.5",
-        "Li5.5AsS4.5Br1.5",
-        "Li6AsS5I",
-        "Li6SbS5I",
-        "Li6.7Sb0.3Si0.7S5I",
-        "Li6.7Si0.7Sb0.3S5I",
-    ],
-    "LPS": [
-        "Li3PS4",
-        "Li3AsS4",
-        "Li4SnS4",
-    ],
-    "LGePS": [
-        "Li10GeP2S12",
-        "Li10SnP2S12",
-        "Li10SiP2S12",
-        "Li9.54Si1.74P1.44S11.7Br0.3",
-        "Li9.54Si1.74P1.44S11.1Br0.3O0.6",
-        "Li9.54Si1.566Sn0.174P1.44S11.1Br0.3O0.6",
-    ],
-    "LiZrCl": [
-        "Li2ZrCl6",
-    ],
-    "LiInCl": [
-        "Li3InCl6",
-    ],
-    "LiYCl": [
-        "Li3YCl6",
-        "Li3YBr6",
-    ],
-}
+# profile 中的内联任务列表；非 None 时可直接运行 --profile，无需 TSV。
+# 每项为 {"formula": 目标化学式, "base": 母体化学式}。
+PROFILE_TASKS: Optional[List[Dict[str, str]]] = None
 
 # 为 True 时，任务只能从已有本地 CIF 的 base 或同一 CSV 中先生成的任务开始；
 # 适合完全离线/本地运行。
 REQUIRE_LOCAL_BASE = False
-
-# 可作为 target == parent 任务的稳定 parent，即使它不是清单中的另一行。
-KNOWN_BASES = {
-    "Li6PS5Cl",
-    "Li3PS4",
-    "Li3AsS4",
-    "Li4SnS4",
-    "Li10GeP2S12",
-    "Li10SnP2S12",
-    "Li10SiP2S12",
-    "Li2ZrCl6",
-    "Li3InCl6",
-    "Li3YCl6",
-    "Li3YBr6",
-    # 项目中常用的掺杂 parent。把它们视为 base 可以让规划器停在 parent，
-    # 避免 parent -> target -> parent 的循环。
-    "Li5.5AsS4.5Br1.5",
-    "Li6.7Si0.7Sb0.3S5I",
-    "Li9.54Si1.74P1.44S11.7Br0.3",
-    "Li9.54Si1.74P1.44S11.1Br0.3O0.6",
-}
 
 # 仅用于规划和 Li 电荷平衡的氧化态。
 BASE_OX = {
@@ -245,6 +222,39 @@ AMBIGUOUS_OX = {
     "Sn": (4, 2),
     "Fe": (3, 2),
 }
+
+NOBLE_GASES = {"He", "Ne", "Ar", "Kr", "Xe", "Rn"}
+
+
+@lru_cache(maxsize=None)
+def _common_oxidation_states(symbol: str) -> Tuple[int, ...]:
+    """用 pymatgen 获取元素常见价态；失败时返回空元组。"""
+    try:
+        from pymatgen.core import Element
+
+        element = Element(symbol)
+        states = element.common_oxidation_states or element.oxidation_states
+        values = [
+            int(round(float(state)))
+            for state in states
+            if isinstance(state, (int, float))
+            and abs(float(state) - round(float(state))) < 1e-9
+        ]
+        return tuple(dict.fromkeys(values))
+    except Exception:
+        return ()
+
+
+def _oxidation_candidates(symbol: str) -> Tuple[int, ...]:
+    """项目偏好价态优先，随后补充 pymatgen 的常见价态。"""
+    preferred: List[int] = []
+    if symbol in BASE_OX:
+        preferred.append(BASE_OX[symbol])
+    preferred.extend(AMBIGUOUS_OX.get(symbol, ()))
+    candidates = list(dict.fromkeys(preferred + list(_common_oxidation_states(symbol))))
+    if not candidates and symbol in NOBLE_GASES:
+        candidates = [0]
+    return tuple(candidates)
 
 CATIONS = {
     "Li", "P", "As", "Sb", "Si", "Sn", "Ge", "Zr",
@@ -317,10 +327,6 @@ def formula_key(formula: str) -> Tuple[Tuple[str, float], ...]:
     return tuple(sorted((element, round(amount, 4)) for element, amount in counts.items()))
 
 
-def is_known_base(formula: str) -> bool:
-    return formula_key(formula) in {formula_key(item) for item in KNOWN_BASES}
-
-
 def normalize_formula_key(text: str) -> str:
     return re.sub(r"[\s_\-]+", "", str(text)).lower()
 
@@ -334,19 +340,41 @@ def charge(counts: Dict[str, float], oxidation: Dict[str, int]) -> float:
 
 
 def find_valence_model(*formulas: str) -> Optional[Dict[str, int]]:
-    """为所有化学式寻找一致的氧化态分配。"""
+    """为所有化学式寻找一致的氧化态分配。
+
+    优先使用项目内的偏好价态；不平衡时再尝试 pymatgen 提供的常见价态。
+    组合数上限 4096，避免复杂体系组合爆炸。
+    """
     elements = set()
     for formula in formulas:
         elements.update(parse_formula(formula))
-    if not elements.issubset(BASE_OX):
+
+    candidates = {element: _oxidation_candidates(element) for element in elements}
+    if any(not states for states in candidates.values()):
         return None
 
-    ambiguous = sorted(element for element in elements if element in AMBIGUOUS_OX)
-    for values in itertools.product(*(AMBIGUOUS_OX[element] for element in ambiguous)):
-        oxidation = dict(BASE_OX)
-        oxidation.update(dict(zip(ambiguous, values)))
-        if all(abs(charge(parse_formula(formula), oxidation)) < 1e-4 for formula in formulas):
-            return oxidation
+    oxidation = {element: states[0] for element, states in candidates.items()}
+    if all(abs(charge(parse_formula(formula), oxidation)) < 1e-4 for formula in formulas):
+        return oxidation
+
+    variable = sorted(
+        (element for element, states in candidates.items() if len(states) > 1),
+        key=lambda element: (len(candidates[element]), element),
+    )
+    max_combinations = 4096
+    chosen: List[str] = []
+    total = 1
+    for element in variable:
+        if total * len(candidates[element]) > max_combinations:
+            break
+        chosen.append(element)
+        total *= len(candidates[element])
+
+    for values in itertools.product(*(candidates[element] for element in chosen)):
+        trial = dict(oxidation)
+        trial.update(zip(chosen, values))
+        if all(abs(charge(parse_formula(formula), trial)) < 1e-4 for formula in formulas):
+            return trial
     return None
 
 
@@ -359,24 +387,19 @@ def charge_balanced_li(counts: Dict[str, float], oxidation: Dict[str, int]) -> f
     return -non_li_charge / oxidation["Li"]
 
 
-def same_site_class(host: str, dopant: str) -> bool:
+def same_site_class(
+    host: str,
+    dopant: str,
+    oxidation: Optional[Dict[str, int]] = None,
+) -> bool:
+    if oxidation:
+        host_charge = oxidation.get(host, 0)
+        dopant_charge = oxidation.get(dopant, 0)
+        if host_charge and dopant_charge:
+            return (host_charge > 0) == (dopant_charge > 0)
     return (host in CATIONS and dopant in CATIONS) or (
         host in ANIONS and dopant in ANIONS
     )
-
-
-def unique_formulas(formulas: Sequence[str]) -> List[str]:
-    result: List[str] = []
-    seen = set()
-    for formula in formulas:
-        try:
-            key = formula_key(formula)
-        except Exception:
-            continue
-        if key not in seen:
-            seen.add(key)
-            result.append(formula)
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +494,7 @@ def plan_path(
         pairs: List[Tuple[float, str, str]] = []
         for host in hosts:
             for dopant in dopants:
-                if not same_site_class(host, dopant):
+                if not same_site_class(host, dopant, oxidation):
                     continue
                 amount = min(
                     state.get(host, 0.0) - target_counts.get(host, 0.0),
@@ -511,7 +534,10 @@ def plan_path(
     return recurse(dict(parent_counts), 0, [])
 
 
-def choose_dummy_pair(formula: str) -> Optional[Tuple[str, str]]:
+def choose_dummy_pair(
+    formula: str,
+    oxidation: Optional[Dict[str, int]] = None,
+) -> Optional[Tuple[str, str]]:
     counts = parse_formula(formula)
     host = next(
         (
@@ -523,7 +549,18 @@ def choose_dummy_pair(formula: str) -> Optional[Tuple[str, str]]:
     )
     if host is None:
         return None
-    pool = ANIONS if host in ANIONS else CATIONS
+    pool = []
+    if oxidation:
+        host_charge = oxidation.get(host, 0)
+        pool = [
+            element
+            for element, charge in oxidation.items()
+            if element != "Li"
+            and element != host
+            and charge * host_charge > 0
+        ]
+    if not pool:
+        pool = list(ANIONS if host in ANIONS else CATIONS)
     for dopant in sorted(pool):
         if dopant != "Li" and dopant != host and dopant not in counts:
             return host, dopant
@@ -534,7 +571,7 @@ def plan_supercell_multiplier(
     stages: Sequence[Stage],
     base_path: Path,
     max_atoms: int,
-    min_formula_units: int = 100,
+    min_formula_units: int = 0,
 ) -> Tuple[Optional[int], int, str]:
     """按整条替换路径一次算出需要的体积倍数 M（只在阶段 1 生效）。
 
@@ -542,11 +579,13 @@ def plan_supercell_multiplier(
     取 lcm 得到 M。这样阶段 1 直接扩到 M、后续阶段固定 --scaling 1,1,1，
     不会出现「体积倍数按阶段相乘」或「小胞里凑不整」的问题。
 
-    再把 M 乘一个整数因子，使超胞至少含 min_formula_units 个 f.u.（默认
-    100）。统一的胞大小让整套实验的能量/体积可直接比较，也弱化了周期性
-    镜像的自相互作用；计数仍保持精确。
+    默认不做额外放大（min_formula_units=0）；设置该值时才把 M 乘一个
+    整数因子，使超胞至少含 min_formula_units 个 f.u.。
 
-    返回 (M, 原子数, 错误信息)。M 为 None 表示预算内无法精确整数化。
+    只限制 max_atoms 上限：如果精确整数化需要超过预算，就退到预算允许的
+    最大倍数，由 generate_stru.py 做有理逼近并显式报告组成偏差。
+
+    返回 (M, 原子数, 错误信息)。M 为 None 表示预算内无法构造超胞。
     """
     # 延迟导入：--list/--dry-run 只有存在本地 base 时才需要 pymatgen
     import generate_stru as engine
@@ -558,36 +597,39 @@ def plan_supercell_multiplier(
     max_multiplier = max(1, max_atoms // max(len(primitive), 1))
 
     multiplier = 1
+    approximate = False
     for stage in stages:
         if stage.base_only:
             continue
-        minimal, denominators, exact = engine.required_volume_multiplier(
+        minimal, _denominators, exact = engine.required_volume_multiplier(
             stage.base_formula,
             stage.target_formula,
             formula_units,
             max_multiplier,
         )
         if minimal is None or not exact:
-            return None, len(primitive) * (minimal or 1), (
-                f"规划期拒绝：阶段 {stage.host}->{stage.dopant} "
-                f"{stage.amount:g} 在原子预算 {max_atoms} 内无法精确整数化"
-                f"（本基胞最多 {max_multiplier} 倍，各元素分母 {denominators}）。"
-                "请提高 --max-supercell-atoms"
-            )
+            # 精确整数化超出预算：用预算允许的最大倍数，交给引擎近似
+            approximate = True
+            multiplier = max_multiplier
+            break
         multiplier = multiplier * minimal // math.gcd(multiplier, minimal)
 
-    units = formula_units * multiplier
-    if min_formula_units and units < min_formula_units:
-        factor = -(-min_formula_units // units)
-        multiplier *= factor
+    if not approximate:
+        units = formula_units * multiplier
+        if min_formula_units and units < min_formula_units:
+            factor = -(-min_formula_units // units)
+            multiplier *= factor
 
     atoms = len(primitive) * multiplier
     if atoms > max_atoms:
         return None, atoms, (
-            f"规划期拒绝：按整条替换路径需要体积倍数 {multiplier}"
+            f"规划期拒绝：需要体积倍数 {multiplier}"
             f"（≈{atoms} 原子），超过原子预算 {max_atoms}；"
             "请提高 --max-supercell-atoms"
         )
+    if approximate:
+        # 不强制指定倍数，让引擎按 --max-supercell-atoms 自动选择并做有理逼近
+        return None, atoms, ""
     return multiplier, atoms, ""
 
 
@@ -595,13 +637,24 @@ def plan_task(
     task: Task,
     known_targets: set,
     max_atoms: int = 2000,
-    min_formula_units: int = 100,
+    min_formula_units: int = 0,
 ) -> Tuple[Optional[str], List[Stage], str]:
     """返回 (parent, stages, error)。"""
     target_counts = parse_formula(task.formula)
-    parents = unique_formulas(PARENT_LIBRARY.get(task.label, []))
-    if not parents:
-        return None, [], f"未知或未配置的 base 标签: {task.label}"
+    try:
+        parent_counts = parse_formula(task.label)
+    except ValueError:
+        return None, [], f"base 必须是合法化学式: {task.label}"
+    unknown = sorted(
+        element
+        for element in set(parent_counts) | set(target_counts)
+        if not _oxidation_candidates(element)
+    )
+    if unknown:
+        return None, [], (
+            f"base/target 含不支持的元素 {', '.join(unknown)}: {task.label}"
+        )
+    parents = [task.label]
 
     best_score = None
     best_parent = None
@@ -625,14 +678,11 @@ def plan_task(
         if same_composition:
             allowed = find_base_path(parent) is not None
             if not allowed and not REQUIRE_LOCAL_BASE:
-                allowed = (
-                    formula_key(parent) in known_targets
-                    or is_known_base(parent)
-                )
+                allowed = formula_key(parent) in known_targets
             if not allowed:
                 reasons.append(f"{parent}: target 与 parent 相同但无本地/CIF 来源")
                 continue
-            dummy = choose_dummy_pair(parent)
+            dummy = choose_dummy_pair(parent, oxidation)
             if dummy is None:
                 reasons.append(f"{parent}: 无法为 base-only 任务选择占位取代元素")
                 continue
@@ -646,8 +696,8 @@ def plan_task(
                 base_only=True,
             )
             local = 2 if find_base_path(parent) is not None else 0
-            if local or is_known_base(parent):
-                # 真实 base（本地 CIF 或已知稳定 parent）最理想。
+            if local:
+                # 本地已有 CIF 的 base 最理想。
                 score = (0, -local, 0.0)
             else:
                 # 目标之所以成为“自己的 parent”，只是因为它出现在另一行；
@@ -812,14 +862,14 @@ def write_progress(path: Path, tasks: Sequence[Task]) -> None:
         try:
             with open(path, newline="", encoding="utf-8") as handle:
                 for row in csv.DictReader(handle):
-                    task_id = row.get("id", "")
-                    if not task_id:
+                    key = (row.get("formula") or row.get("id") or "").strip()
+                    if not key:
                         continue
                     if row.get("status") == "done_resumed":
                         row["status"] = "done"
                     elif row.get("status") == "skipped_resumed":
                         row["status"] = "skipped"
-                    existing[task_id] = row
+                    existing[key] = row
         except (OSError, csv.Error):
             existing = {}
 
@@ -827,10 +877,11 @@ def write_progress(path: Path, tasks: Sequence[Task]) -> None:
         # 被 --resume 跳过的任务已有完整行；保留历史计数，不要用空默认值覆盖。
         if (
             task.status in {"done_resumed", "skipped_resumed"}
-            and task.task_id in existing
+            and task.formula in existing
         ):
+            existing[task.formula]["id"] = task.task_id
             continue
-        existing[task.task_id] = {
+        existing[task.formula] = {
             "task_index": task.index,
             "id": task.task_id,
             "formula": task.formula,
@@ -939,7 +990,7 @@ def adaptive_stage_budget(
     每个目标的胞只扩一次，因此各阶段原子数大致相同。小胞和早期阶段更便宜，
     因此筛选更宽、弛豫更多；大胞和后期阶段弛豫更少但步数更多。
 
-    显式传入这三个设置中的任意一个，会关闭该项的自适应；
+    自适应默认关闭；开启后显式传入这三个设置中的任意一个，会关闭该项的自适应；
     --no-adaptive-budget 会关闭全部三项。
     """
     budget = {
@@ -1046,10 +1097,10 @@ def build_command(
     if base_path is not None:
         command += ["--base-structure", str(base_path)]
 
-    model = getattr(args, "model", None) or os.environ.get("MLIP_MODEL")
-    if not model and args.mlip == "mattersim" and MODEL_PATH.is_file():
-        model = str(MODEL_PATH)
-    if model:
+    model = getattr(args, "model", None)
+    if model in (None, "default"):
+        model = os.environ.get("MLIP_MODEL") or os.environ.get("MATTERSIM_MODEL")
+    if model and str(model).lower() != "default":
         command += ["--model", str(model)]
     if (
         stage_index == 0
@@ -1070,15 +1121,35 @@ def build_command(
         else:
             site_filter = "all"
     if not base_only and site_filter != "all":
-        command += [
-            "--host-site-filter",
-            site_filter,
-            "--host-framework-element",
-            "P,Si,Ge,Sn,As,Sb",
-        ]
+        command += ["--host-site-filter", site_filter]
     if not base_only and stage.amount < 0.05:
         command += ["--max-supercell-atoms", str(max(args.max_supercell_atoms, 1500))]
-    command += ["--substitution-sampler", "random"]
+
+    if args.host_wyckoff:
+        command += ["--host-wyckoff", str(args.host_wyckoff)]
+    command += [
+        "--host-framework-element", str(args.host_framework_element),
+        "--host-framework-cutoff", str(args.host_framework_cutoff),
+        "--substitution-sampler", str(args.substitution_sampler),
+        "--stoichiometry-tolerance", str(args.stoichiometry_tolerance),
+        "--n-samples", str(args.n_samples),
+        "--min-distance", str(args.min_distance),
+        "--min-site-site-distance", str(args.min_site_site_distance),
+        "--candidate-pool-size", str(args.candidate_pool_size),
+        "--seed", str(args.seed),
+        "--screen-batch-size", str(args.screen_batch_size),
+        "--relax-natoms-per-batch", str(args.relax_natoms_per_batch),
+        "--relax-chunk-size", str(args.relax_chunk_size),
+        "--relax-timeout", str(args.relax_timeout),
+    ]
+    if args.basestru_dir:
+        command += ["--basestru-dir", str(args.basestru_dir)]
+    if not args.use_basestru:
+        command += ["--no-use-basestru"]
+    if not args.allow_stoichiometry_approximation:
+        command += ["--no-allow-stoichiometry-approximation"]
+    if not args.relax_cell:
+        command += ["--no-relax-cell"]
     return command
 
 
@@ -1136,6 +1207,54 @@ def parse_child_line(line: str, logger: RunLogger) -> None:
 def read_json(path: Path) -> Dict:
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def strip_json_comments(text: str) -> str:
+    """去掉 JSONC 的 // 和 /* */ 注释，忽略字符串内部的斜杠。"""
+    result = []
+    index = 0
+    in_string = False
+    escaped = False
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+
+        if char == "/" and index + 1 < length:
+            next_char = text[index + 1]
+            if next_char == "/":
+                index += 2
+                while index < length and text[index] not in "\r\n":
+                    index += 1
+                continue
+            if next_char == "*":
+                index += 2
+                while index + 1 < length and not (
+                    text[index] == "*" and text[index + 1] == "/"
+                ):
+                    index += 1
+                index = min(index + 2, length)
+                result.append(" ")
+                continue
+
+        result.append(char)
+        index += 1
+    return "".join(result)
 
 
 def run_base_only_stage(
@@ -1290,10 +1409,16 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
                     raise RuntimeError(error)
                 task.supercell_multiplier = multiplier
                 task.supercell_atoms = atoms
-                logger.log(
-                    f"  supercell: 按整条替换路径一次扩胞 ×{multiplier}"
-                    f"（≈{atoms} 原子）"
-                )
+                if multiplier is None:
+                    logger.log(
+                        f"  supercell: auto（精确整数化超出预算，"
+                        f"引擎将按预算做有理逼近，原子数上限≈{atoms}）"
+                    )
+                else:
+                    logger.log(
+                        f"  supercell: 按整条替换路径一次扩胞 ×{multiplier}"
+                        f"（≈{atoms} 原子）"
+                    )
 
         for stage_index, stage in enumerate(task.stages):
             output_dir = stage_output_dir(task, stage_index)
@@ -1351,6 +1476,28 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
         task.status = "failed"
         task.error = str(exc)
         task.elapsed_s = time.time() - started
+        try:
+            fail_dir = task_output_dir(task)
+            fail_dir.mkdir(parents=True, exist_ok=True)
+            (fail_dir / "error.txt").write_text(
+                "\n".join(
+                    [
+                        f"task: {task.task_id}",
+                        f"formula: {task.formula}",
+                        f"base: {task.label}",
+                        "status: failed",
+                        f"reason: {exc}",
+                        f"log: {OUTPUT_ROOT / 'run.log'}",
+                        "",
+                        "traceback:",
+                        traceback.format_exc().rstrip(),
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
         logger.log(f"  TASK FAILED {task.task_id}: {exc}")
         logger.log("  traceback:")
         for line in traceback.format_exc().rstrip().splitlines():
@@ -1392,24 +1539,37 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
     路径相对本脚本解析。
     """
     global DEFAULT_CSV, OUTPUT_ROOT, REQUIRE_LOCAL_BASE
-    global PARENT_LIBRARY, KNOWN_BASES
+    global PROFILE_TASKS
 
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw_text = Path(path).read_text(encoding="utf-8")
+    data = json.loads(strip_json_comments(raw_text))
     defaults_block = data.get("defaults") or {}
+    if "parent_library" in data:
+        raise ValueError(
+            "parent_library 已移除；请把 base 写成具体母体化学式"
+        )
+    if "known_bases" in data:
+        raise ValueError(
+            "known_bases 已移除；base 请写具体母体化学式"
+        )
+    if "relax" in data or "relax" in defaults_block:
+        raise ValueError(
+            'relax 已移除；只生成结构请设置 "mlip": "none"'
+        )
 
-    if data.get("csv"):
-        DEFAULT_CSV = (PROJECT_ROOT / data["csv"]).resolve()
+    if "csv" in data or "csv" in defaults_block:
+        raise ValueError('csv 已改名为 input；请使用 "input": "..."')
+    if data.get("input"):
+        DEFAULT_CSV = (PROJECT_ROOT / data["input"]).resolve()
     if data.get("output_root"):
         OUTPUT_ROOT = (PROJECT_ROOT / data["output_root"]).resolve()
+    if "tasks" in data:
+        PROFILE_TASKS = (
+            None if data["tasks"] is None
+            else normalize_profile_tasks(data["tasks"])
+        )
     if "require_local_base" in data:
         REQUIRE_LOCAL_BASE = bool(data["require_local_base"])
-    if data.get("parent_library"):
-        PARENT_LIBRARY = {
-            label: [str(x) for x in formulas]
-            for label, formulas in data["parent_library"].items()
-        }
-    if data.get("known_bases") is not None:
-        KNOWN_BASES = {str(x) for x in data["known_bases"]}
 
     defaults = {
         "csv": str(DEFAULT_CSV),
@@ -1431,6 +1591,8 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
         "min_formula_units",
         "no_mp",
         "label",
+        "log",
+        *BATCH_ENGINE_FIELDS,
     ):
         if key in data:
             defaults[key] = data[key]
@@ -1439,16 +1601,24 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
     parser.set_defaults(**defaults)
 
 
-def collect_tasks(csv_path: Path, args: argparse.Namespace) -> List[Task]:
-    """读取行，应用 label / --only / --limit 过滤并去重。"""
-    tasks = load_tasks(csv_path, use_recommended=args.use_recommended)
+def collect_tasks(
+    csv_path: Path,
+    args: argparse.Namespace,
+    use_profile_tasks: bool = False,
+) -> List[Task]:
+    """读取行，应用 label / --only / --limit 过滤并去重。
+
+    profile 提供内联 tasks 且未显式给出 --csv 时，直接使用内联任务。
+    """
+    if use_profile_tasks and PROFILE_TASKS is not None:
+        tasks = load_profile_tasks(PROFILE_TASKS)
+    else:
+        tasks = load_tasks(csv_path, use_recommended=args.use_recommended)
     if args.label:
         wanted = {label.strip() for label in args.label}
         tasks = [task for task in tasks if task.label.strip() in wanted]
     tasks = filter_tasks(tasks, args.only, args.limit)
-    if not args.keep_duplicates:
-        mark_duplicate_formulas(tasks)
-    return tasks
+    return dedupe_tasks_by_formula(tasks, keep_duplicates=args.keep_duplicates)
 
 
 def sync_bases() -> int:
@@ -1534,8 +1704,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--csv",
         default=str(DEFAULT_CSV),
         help=(
-            "本次要跑的组分清单（TSV/CSV，列：ID / 化学式 / base / 推荐化学式）。"
-            "相对路径先按脚本目录解析。若与 profile 的 csv 不同且未指定 "
+            "本次要跑的组分清单（TSV，必填列：化学式 / base；"
+            "可选列：推荐化学式；旧的 ID 列会被忽略）。"
+            "相对路径先按脚本目录解析。若与 profile 的 input 不同且未指定 "
             "--output-root，会自动使用 output/<csv 文件名>/（日志在其中 run.log）"
         ),
     )
@@ -1567,11 +1738,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--adaptive-budget",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help=(
             "按阶段位置和超胞原子数自动调整 n_candidates / n_relax / "
             "relax_steps：小胞、前段筛选更宽、弛豫更多；大胞、后段减少 "
-            "n_relax 并增加 relax_steps。显式给出的对应参数不会被覆盖"
+            "n_relax 并增加 relax_steps。默认关闭，使用固定预算"
         ),
     )
     parser.add_argument(
@@ -1599,15 +1770,20 @@ def build_parser() -> argparse.ArgumentParser:
         ],
         help=(
             "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
-            "none 只生成结构。MACE/Orb 会自动使用各自环境"
+            "none 只生成结构（不筛选、不弛豫）。MACE/Orb 会自动使用各自环境"
         ),
     )
     parser.add_argument(
         "--model",
         default=None,
+        type=parse_model_choice,
         help=(
-            "模型名或权重路径；默认 MatterSim 用 MATTERSIM_MODEL "
-            "或 models/mattersim-v1.0.0-1M.pth，其他后端用各自默认值"
+            "模型简称（需与 --mlip 匹配）："
+            "mattersim: default/mattersim-1m/mattersim-5m；"
+            "mace: mace-mpa-0；"
+            "chgnet: chgnet-0.3.0/chgnet-0.2.0；"
+            "sevenn: sevennet-0；grace: grace-default；orb: orb-v3；"
+            "也可传存在的权重文件"
         ),
     )
     parser.add_argument("--device", default=DEVICE)
@@ -1623,26 +1799,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--min-formula-units",
         type=int,
-        default=100,
+        default=0,
         help=(
-            "每个目标至少扩到这么多 f.u.（默认 100）。体积倍数取整条替换路径"
-            "所需最小倍数的整数倍，组成仍精确；统一的胞大小让各目标能量可比"
+            "每个目标至少扩到这么多 f.u.（默认 0，不做额外放大）。"
+            "体积倍数取整条替换路径所需最小倍数的整数倍，组成仍精确；"
+            "增大该值可统一胞大小、提高能量可比性"
         ),
+    )
+    add_engine_arguments(
+        parser,
+        defaults=BATCH_ENGINE_DEFAULTS,
+        fields=BATCH_ENGINE_FIELDS,
     )
     parser.add_argument(
         "--profile",
         default=None,
         help=(
-            "JSON profile: csv / output_root / log_dir / parent_library / "
-            "known_bases / require_local_base / defaults. "
-            "profiles/default.json is a generic starting point"
+            "JSON profile（支持 // 和 /* */ 注释）: input / tasks / output_root / "
+            "require_local_base / label / defaults. "
+            "input 为 TSV 清单路径；tasks 为内联任务列表（每项含 formula/base），"
+            "提供后可省略 TSV。显式 --csv 优先。"
+            "profiles/default.json 是包含全部可调字段的完整模板"
         ),
     )
     parser.add_argument(
         "--label",
         nargs="+",
         default=None,
-        help="Only run rows whose base label is one of these (e.g. LPSC)",
+        help="Only run rows whose base formula is one of these (e.g. Li6PS5Cl)",
     )
     parser.add_argument(
         "--sync-bases",
@@ -1688,7 +1872,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--only",
         nargs="+",
         default=None,
-        help="只运行指定 ID 或化学式",
+        help="只运行指定化学式",
     )
     parser.add_argument("--limit", type=int, default=None, help="只运行前 N 个任务")
     parser.add_argument(
@@ -1699,7 +1883,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keep-duplicates",
         action="store_true",
-        help="保留化学式完全相同的重复行；默认只运行第一次出现的那一行",
+        help="兼容旧参数；化学式是唯一追踪键，重复化学式会报错",
     )
     return parser
 
@@ -1712,32 +1896,67 @@ def load_tasks(path: Path, use_recommended: bool = False) -> List[Task]:
             raise ValueError(f"空文件: {path}")
         # 处理 "base" 表头可能带有的前导空格。
         field_map = {name.strip(): name for name in reader.fieldnames}
-        id_field = field_map.get("ID")
         formula_field = field_map.get("化学式")
         base_field = field_map.get("base")
         recommended_field = field_map.get("推荐化学式")
-        if not id_field or not formula_field:
-            raise ValueError(f"缺少 ID/化学式 列: {reader.fieldnames}")
+        if not formula_field or not base_field:
+            raise ValueError(
+                f"缺少 化学式/base 列: {reader.fieldnames}"
+            )
 
         for index, row in enumerate(reader, start=1):
-            task_id = (row.get(id_field) or "").strip()
             formula = (row.get(formula_field) or "").strip()
-            if not task_id or not formula:
+            label = (row.get(base_field) or "").strip()
+            if not formula and not label:
                 continue
+            if not formula:
+                raise ValueError(f"第 {index} 行缺少 化学式")
+            if not label:
+                raise ValueError(f"第 {index} 行缺少 base")
+
             if use_recommended and recommended_field:
                 recommended = (row.get(recommended_field) or "").strip()
                 if recommended:
                     formula = recommended
-            label = (row.get(base_field) or "").strip() if base_field else ""
             tasks.append(
                 Task(
                     index=index,
-                    task_id=task_id,
+                    task_id=formula,
                     formula=formula,
                     label=label,
                 )
             )
     return tasks
+
+
+def normalize_profile_tasks(raw: object) -> List[Dict[str, str]]:
+    """校验 profile 内联任务列表，返回统一的 formula/base 结构。"""
+    if not isinstance(raw, list):
+        raise ValueError("profile 的 tasks 必须是列表")
+    result: List[Dict[str, str]] = []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"tasks 第 {index} 项必须是对象")
+        formula = str(item.get("formula") or "").strip()
+        base = str(item.get("base") or item.get("label") or "").strip()
+        if not formula:
+            raise ValueError(f"tasks 第 {index} 项缺少 formula")
+        if not base:
+            raise ValueError(f"tasks 第 {index} 项缺少 base")
+        result.append({"formula": formula, "base": base})
+    return result
+
+
+def load_profile_tasks(tasks_data: Sequence[Dict[str, str]]) -> List[Task]:
+    return [
+        Task(
+            index=index,
+            task_id=item["formula"],
+            formula=item["formula"],
+            label=item["base"],
+        )
+        for index, item in enumerate(tasks_data, start=1)
+    ]
 
 
 def filter_tasks(
@@ -1758,17 +1977,31 @@ def filter_tasks(
     return selected
 
 
-def mark_duplicate_formulas(tasks: Sequence[Task]) -> Sequence[Task]:
-    """每个组成保留第一个任务，后续标记为重复。"""
+def dedupe_tasks_by_formula(
+    tasks: Sequence[Task], keep_duplicates: bool = False
+) -> List[Task]:
+    """每个化学式只保留第一个任务。
+
+    化学式现在是任务、日志和 progress.csv 的唯一追踪键，因此重复化学式
+    无法再靠 ID 区分。默认直接丢弃重复行；显式要求保留时给出明确错误。
+    """
     seen: Dict[Tuple[Tuple[str, float], ...], Task] = {}
+    unique: List[Task] = []
+    duplicates: List[Task] = []
     for task in tasks:
         key = formula_key(task.formula)
         if key in seen:
-            task.status = "skipped"
-            task.error = f"重复化学式，与 {seen[key].task_id} 相同（输出目录会冲突）"
-        else:
-            seen[key] = task
-    return tasks
+            duplicates.append(task)
+            continue
+        seen[key] = task
+        unique.append(task)
+    if duplicates and keep_duplicates:
+        formulas = ", ".join(task.formula for task in duplicates)
+        raise ValueError(
+            "化学式是唯一追踪键，不能保留重复化学式: "
+            f"{formulas}；请合并重复行或去掉 --keep-duplicates"
+        )
+    return unique
 
 
 def order_tasks(tasks: Sequence[Task]) -> List[Task]:
@@ -1814,9 +2047,12 @@ def apply_previous_progress(
     if not progress_path.is_file():
         return
     with open(progress_path, newline="", encoding="utf-8") as handle:
-        rows = {row["id"]: row for row in csv.DictReader(handle)}
+        rows = {
+            (row.get("formula") or row.get("id") or "").strip(): row
+            for row in csv.DictReader(handle)
+        }
     for task in tasks:
-        previous = rows.get(task.task_id)
+        previous = rows.get(task.formula)
         if not previous:
             continue
         status = previous.get("status", "")
@@ -1850,6 +2086,12 @@ def main() -> int:
 
     default_csv = resolve_csv_path(str(parser.get_default("csv")))
     args = parser.parse_args()
+    try:
+        if args.model and str(args.model).lower() != "default":
+            validate_model_choice(args.model)
+        validate_model_for_mlip(args.mlip, args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.allow_mp:
         args.no_mp = False
 
@@ -1875,12 +2117,16 @@ def main() -> int:
     if args.sync_bases:
         return sync_bases()
     if args.check_bases:
-        return check_bases(collect_tasks(csv_path, args), args)
+        return check_bases(
+            collect_tasks(csv_path, args, use_profile_tasks=not csv_given),
+            args,
+        )
 
     output_root = Path(args.output_root).expanduser().resolve()
     OUTPUT_ROOT = output_root
 
-    tasks = collect_tasks(csv_path, args)
+    tasks = collect_tasks(csv_path, args, use_profile_tasks=not csv_given)
+    using_profile_tasks = not csv_given and PROFILE_TASKS is not None
     if not tasks:
         print("没有匹配的任务", file=sys.stderr)
         return 2
@@ -1910,7 +2156,7 @@ def main() -> int:
     if args.log:
         log_path = Path(args.log).expanduser()
         if not log_path.is_absolute():
-            log_path = (SCRIPT_DIR / log_path).resolve()
+            log_path = (PROJECT_ROOT / log_path).resolve()
     else:
         # 日志直接放在本次输出目录里：output/<name>/run.log
         log_path = Path(OUTPUT_ROOT) / "run.log"
@@ -1920,7 +2166,10 @@ def main() -> int:
     skipped = len(tasks) - planned
     logger.log("=" * 78)
     logger.log("Batch structure generation")
-    logger.log(f"csv:         {csv_path}")
+    if using_profile_tasks:
+        logger.log("tasks:       profile inline")
+    else:
+        logger.log(f"csv:         {csv_path}")
     logger.log(f"tasks:       {len(tasks)} (planned={planned}, skipped={skipped})")
     logger.log(f"output root: {OUTPUT_ROOT}")
     logger.log(

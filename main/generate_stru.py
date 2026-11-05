@@ -30,17 +30,21 @@ try:
     from potentials import (
         PotentialUnavailable as MattersimUnavailable,
         create_potential,
+        expand_model_choice,
         make_step_tracked_relaxer,
         model_identity,
         resolve_device,
+        validate_model_for_mlip,
     )
 except ImportError:  # imported as main.generate_stru
     from main.potentials import (
         PotentialUnavailable as MattersimUnavailable,
         create_potential,
+        expand_model_choice,
         make_step_tracked_relaxer,
         model_identity,
         resolve_device,
+        validate_model_for_mlip,
     )
 
 
@@ -268,6 +272,7 @@ def plan_scaling_for_target(
                 "multiplier": forced,
                 "denominators": denominators,
                 "exact": True,
+                "budget_limited": False,
                 "note": (
                     f"按替换路径指定的体积倍数 {forced}，"
                     f"矩阵 {'x'.join(str(v) for v in scaling)}"
@@ -288,6 +293,7 @@ def plan_scaling_for_target(
                 "multiplier": multiplier,
                 "denominators": denominators,
                 "exact": False,
+                "budget_limited": True,
                 "note": (
                     f"精确整数化需要体积倍数 {multiplier}"
                     f"（≈{len(structure) * multiplier} 原子），"
@@ -310,6 +316,7 @@ def plan_scaling_for_target(
                 "multiplier": multiplier,
                 "denominators": denominators,
                 "exact": False,
+                "budget_limited": True,
                 "note": (
                     f"精确整数化 + 至少 {min_formula_units} f.u. 需要体积倍数 "
                     f"{multiplier}（≈{len(structure) * multiplier} 原子），"
@@ -323,6 +330,7 @@ def plan_scaling_for_target(
             "multiplier": multiplier,
             "denominators": denominators,
             "exact": exact,
+            "budget_limited": not exact,
             "note": (
                 f"按下标分母 LCM 定体积倍数，"
                 f"矩阵 {'x'.join(str(v) for v in scaling)}"
@@ -339,6 +347,7 @@ def plan_scaling_for_target(
         "multiplier": multiplier,
         "denominators": {},
         "exact": None,
+        "budget_limited": False,
         "note": f"用户指定矩阵 {'x'.join(str(v) for v in scaling)}",
     }
 
@@ -940,6 +949,8 @@ def calculate_doping_numbers(
     allow_approximation=False,
     stoichiometry_tolerance=0.03,
     multiplier=None,
+    max_supercell_atoms=None,
+    budget_limited=False,
 ):
     """
     根据基础化学式和目标化学式计算：
@@ -1061,10 +1072,17 @@ def calculate_doping_numbers(
     )
 
     if max_deviation > stoichiometry_tolerance:
-        hint = (
-            "可用更大的 --scaling（分母 LCM）换取精度，"
-            "或放宽 --stoichiometry-tolerance"
-        )
+        if budget_limited and max_supercell_atoms is not None:
+            hint = (
+                f"当前近似受 --max-supercell-atoms={max_supercell_atoms} 限制；"
+                "请提高 --max-supercell-atoms（扩大原子数预算）以精确表示目标组成，"
+                "或放宽 --stoichiometry-tolerance 接受近似"
+            )
+        else:
+            hint = (
+                "可用更大的 --scaling（分母 LCM）换取精度，"
+                "或放宽 --stoichiometry-tolerance"
+            )
         raise ValueError(
             f"整数化偏差过大：取代比例 {requested_ratio:.4f} -> "
             f"{actual_ratio:.4f}（{doping_ratio['deviation_percent']:+.2f}%），"
@@ -2161,6 +2179,14 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
+
+    try:
+        validate_model_for_mlip(args.mlip, args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    args.model_choice = args.model or "default"
+    args.model = expand_model_choice(args.mlip, args.model)
     ensure_mlip_env(args.mlip)
 
     if args.n_candidates <= 0:
@@ -2310,6 +2336,7 @@ def main():
         forced_multiplier=args.supercell_multiplier,
     )
 
+    budget_limited = bool(scaling_info.get("budget_limited", False))
     inexact = (
         scaling_info["scaling"] is None
         or scaling_info["exact"] is False
@@ -2335,6 +2362,7 @@ def main():
                 "multiplier": multiplier,
                 "denominators": scaling_info["denominators"],
                 "exact": False,
+                "budget_limited": True,
                 "note": (
                     f"精确整数化需要体积倍数 {exact_multiplier}"
                     f"（≈{len(primitive) * exact_multiplier} 原子）"
@@ -2400,6 +2428,8 @@ def main():
         allow_approximation=args.allow_stoichiometry_approximation,
         stoichiometry_tolerance=args.stoichiometry_tolerance,
         multiplier=scaling_info["multiplier"],
+        max_supercell_atoms=args.max_supercell_atoms,
+        budget_limited=budget_limited,
     )
 
     print(
@@ -2686,7 +2716,7 @@ def main():
     # 后端按需加载：如果全部结果都能从 checkpoint 复用，
     # 就完全不需要加载权重。
     potential = None
-    use_ml = bool(args.relax and args.mlip != "none")
+    use_ml = args.mlip != "none"
 
     if use_ml:
         screening = load_screening(screening_file, ml_fp)
@@ -2743,7 +2773,7 @@ def main():
                     flush=True,
                 )
     else:
-        reason = "--mlip none" if args.mlip == "none" else "--no-relax"
+        reason = "--mlip none"
         print(f"[Screen] {reason}：跳过 MLIP 筛选与弛豫")
 
     # --------------------------------------------------------
@@ -2954,6 +2984,8 @@ def main():
         "candidate_count": len(all_ids),
         "screened_count": len(screening),
         "mlip": args.mlip,
+        "model": args.model,
+        "model_choice": getattr(args, "model_choice", args.model),
         "mlip_enabled": use_ml,
         "mattersim_enabled": bool(use_ml and args.mlip == "mattersim"),
         "selected_for_relaxation": len(selected),

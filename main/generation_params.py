@@ -1,8 +1,9 @@
-"""结构生成参数的唯一来源。
+"""结构生成参数的 schema 与默认值来源。
 
-参数字段只在这里定义一次。generate_stru.py 从该模型构建 argparse 解析器，
-批处理、Python 调用方或未来前端也可以构造同一个对象。执行过程是确定性的：
-参数最终转换为 generate_stru.py 的命令行参数，不涉及语言模型。
+日常运行参数集中在 profiles/*.json；本文件只定义字段类型、校验、默认值和
+CLI 映射。generate_stru.py 从该模型构建 argparse 解析器，批处理也可以复用
+其中的部分字段。执行过程是确定性的：参数最终转换为 generate_stru.py 的
+命令行参数，不涉及语言模型。
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import argparse
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, get_args, get_origin
+from typing import Any, Dict, List, Literal, Optional, Sequence, get_args, get_origin
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -170,14 +171,13 @@ class GenerationParams(BaseModel):
         description="输出目录；调用方可以覆盖为任务目录",
     )
 
-    relax: bool = Field(True, description="是否执行 MLIP 筛选与弛豫")
     mlip: Literal[
         "mattersim", "mace", "chgnet", "sevenn", "grace", "orb", "none"
     ] = Field(
         "mattersim",
         description=(
             "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
-            "none 只生成结构"
+            "none 只生成结构（不筛选、不弛豫）"
         ),
     )
     relax_cell: bool = Field(True, description="弛豫时是否优化晶胞")
@@ -229,10 +229,8 @@ class GenerationParams(BaseModel):
     model: Optional[str] = Field(
         None,
         description=(
-            "MLIP 模型名或权重路径；各后端默认值不同"
-            "（MatterSim .pth、CHGNet 预训练名、SevenNet 7net-0、"
-            "MACE MPA-0/模型文件、GRACE 模型名或 SavedModel 目录、"
-            "Orb .ckpt）"
+            "模型简称（如 mattersim-1m / mattersim-5m / mace-mpa-0），"
+            "也可传存在的权重文件；null = 后端默认"
         ),
     )
     device: Literal["auto", "cpu", "cuda", "mps"] = Field(
@@ -383,18 +381,33 @@ def _negative_flag(flag: str) -> str:
     return "--no-" + flag[2:]
 
 
+def parse_model_choice(value: str) -> str:
+    """argparse 类型：接受模型简称或存在的权重文件。"""
+    try:
+        from potentials import validate_model_choice
+    except ImportError:  # imported as main.generation_params
+        from main.potentials import validate_model_choice
+    try:
+        return validate_model_choice(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def add_engine_arguments(
     parser: argparse.ArgumentParser,
     defaults: Optional[Dict[str, Any]] = None,
+    fields: Optional[Sequence[str]] = None,
 ) -> None:
     """把 GenerationParams 的字段添加到 argparse 解析器。
 
     ``defaults`` 只覆盖独立引擎保留的历史默认值（例如 n_candidates=10
-    与 API 默认 200 的差异）。字段名、类型、帮助、选项和必填标记仍来自
-    该参数类。
+    与 API 默认 200 的差异）。``fields`` 可只添加部分字段，供批量入口
+    复用同一套参数定义。字段名、类型、帮助、选项和必填标记仍来自该参数类。
     """
     defaults = defaults or {}
-    for name, field in GenerationParams.model_fields.items():
+    names = list(GenerationParams.model_fields) if fields is None else list(fields)
+    for name in names:
+        field = GenerationParams.model_fields[name]
         flag = GenerationParams._cli_flag(name)
         kwargs: Dict[str, Any] = {
             "dest": _CLI_DESTS.get(name, name),
@@ -406,6 +419,19 @@ def add_engine_arguments(
             kwargs["default"] = argparse.SUPPRESS
         else:
             kwargs["default"] = defaults.get(name, field.default)
+
+        if name == "model":
+            kwargs["type"] = parse_model_choice
+            kwargs["help"] = (
+                "模型简称（需与 --mlip 匹配）："
+                "mattersim: default/mattersim-1m/mattersim-5m；"
+                "mace: mace-mpa-0；"
+                "chgnet: chgnet-0.3.0/chgnet-0.2.0；"
+                "sevenn: sevennet-0；grace: grace-default；orb: orb-v3；"
+                "也可传存在的权重文件"
+            )
+            parser.add_argument(flag, **kwargs)
+            continue
 
         annotation = _unwrap_annotation(field.annotation)
         if annotation is bool:

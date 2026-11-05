@@ -36,6 +36,104 @@ DEFAULT_MACE_MODEL = PROJECT_ROOT / "models" / "mace-mpa-0-medium.model"
 DEFAULT_ORB_MODEL = (
     PROJECT_ROOT / "models" / "orb-v3-direct-20-omat-20250404.ckpt"
 )
+DEFAULT_MATTERSIM_MODEL_1M = (
+    PROJECT_ROOT / "models" / "mattersim-v1.0.0-1M.pth"
+)
+DEFAULT_MATTERSIM_MODEL_5M = (
+    PROJECT_ROOT / "models" / "mattersim-v1.0.0-5M.pth"
+)
+
+# 通用模型简称 -> (后端, 预置模型名, 本地权重路径)
+MODEL_ALIASES = {
+    "mattersim-1m": (
+        "mattersim", "mattersim-v1.0.0-1m", DEFAULT_MATTERSIM_MODEL_1M
+    ),
+    "mattersim-5m": (
+        "mattersim", "mattersim-v1.0.0-5m", DEFAULT_MATTERSIM_MODEL_5M
+    ),
+    "mace-mpa-0": ("mace", "medium-mpa-0", DEFAULT_MACE_MODEL),
+    "chgnet-0.3.0": ("chgnet", "0.3.0", None),
+    "chgnet-0.2.0": ("chgnet", "0.2.0", None),
+    "sevennet-0": ("sevenn", "7net-0", None),
+    "grace-default": ("grace", None, None),
+    "orb-v3": ("orb", "orb-v3-direct-20-omat", DEFAULT_ORB_MODEL),
+}
+MODEL_CHOICES = ("default", *MODEL_ALIASES)
+
+MODEL_CHOICES_BY_MLIP = {
+    "mattersim": ("default", "mattersim-1m", "mattersim-5m"),
+    "mace": ("default", "mace-mpa-0"),
+    "chgnet": ("default", "chgnet-0.3.0", "chgnet-0.2.0"),
+    "sevenn": ("default", "sevennet-0"),
+    "grace": ("default", "grace-default"),
+    "orb": ("default", "orb-v3"),
+    "none": ("default",),
+}
+
+# 各后端的默认模型（简称未指定或 default 时使用）。
+DEFAULT_MODEL_BY_MLIP = {
+    "mattersim": ("mattersim-v1.0.0-1m", DEFAULT_MATTERSIM_MODEL_1M),
+    "mace": ("medium-mpa-0", DEFAULT_MACE_MODEL),
+    "chgnet": ("0.3.0", None),
+    "sevenn": ("7net-0", None),
+    "grace": (None, None),
+    "orb": ("orb-v3-direct-20-omat", DEFAULT_ORB_MODEL),
+}
+
+
+def validate_model_choice(value):
+    """校验用户输入的模型简称，也允许预置模型名或存在的权重文件。"""
+    key = str(value).strip()
+    if key.lower() in MODEL_CHOICES:
+        return key.lower()
+    if key.lower() in PRESET_MODELS:
+        return key
+    if Path(key).expanduser().is_file():
+        return key
+    raise ValueError(
+        f"model 必须是 {', '.join(MODEL_CHOICES)} 之一，"
+        f"或存在的权重文件: {value}"
+    )
+
+
+def expand_model_choice(mlip, model):
+    """把通用模型简称展开为后端实际使用的模型名/路径。"""
+    if str(mlip) == "none":
+        return None
+
+    key = str(model).strip().lower() if model else "default"
+    if key in {"", "default"}:
+        preset, local = DEFAULT_MODEL_BY_MLIP.get(str(mlip), (None, None))
+        return str(local) if local is not None and Path(local).is_file() else preset
+
+    alias = MODEL_ALIASES.get(key)
+    if alias is None:
+        return str(model)
+
+    backend, preset, local = alias
+    if backend != str(mlip):
+        allowed = ", ".join(MODEL_CHOICES_BY_MLIP.get(str(mlip), ("default",)))
+        raise ValueError(
+            f"model={model!r} 属于 {backend}，与 --mlip {mlip} 不匹配；"
+            f"{mlip} 可选：{allowed}"
+        )
+    return str(local) if local is not None and Path(local).is_file() else preset
+
+
+def validate_model_for_mlip(mlip, model):
+    """按所选 mlip 校验模型简称；路径/预置名无法判断后端，直接放行。"""
+    if not model or str(model).strip().lower() == "default":
+        return
+    alias = MODEL_ALIASES.get(str(model).strip().lower())
+    if alias is None:
+        return
+    backend = alias[0]
+    if backend != str(mlip):
+        allowed = ", ".join(MODEL_CHOICES_BY_MLIP.get(str(mlip), ("default",)))
+        raise ValueError(
+            f"model={model!r} 属于 {backend}，与 --mlip {mlip} 不匹配；"
+            f"{mlip} 可选：{allowed}"
+        )
 
 
 def resolve_device(device="auto"):
@@ -132,7 +230,7 @@ class MatterSimPotential(BasePotential):
         except ImportError as exc:
             raise PotentialUnavailable(
                 "需要 mattersim 才能进行筛选/弛豫。请安装 mattersim，"
-                "或使用 --mlip none / --no-relax 只生成结构。"
+                "或使用 --mlip none 只生成结构。"
             ) from exc
 
         self.load_path = resolve_model_path(model)
@@ -428,7 +526,7 @@ class ChgNetPotential(AseCalculatorPotential):
         if self.model:
             name = Path(str(self.model)).name
             if name in {"0.2.0", "0.3.0"}:
-                net = CHGNet.load(name)
+                net = CHGNet.load(model_name=name)
             else:
                 path = Path(str(self.model)).expanduser()
                 if not path.is_file():
