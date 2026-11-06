@@ -30,7 +30,6 @@ host/dopant/补偿元素会从组成变化自动推断，不需要批量清单�
 | `main/structure_ordering/order_stru.py` | 无序→有序结构搜索（含可选的 MLIP 筛选/弛豫）。 |
 | `main/property_calculation/water_stability.py` | 材料在 O2 / CO2 / H2O 气氛中的热力学稳定性计算。 |
 | `main/summarize_results.py` | 批量运行结果汇总（候选、筛选、弛豫、收敛、最低能量）。 |
-| `main/test_mlips.py` | MLIP 后端 CPU/GPU 冒烟测试。 |
 
 ---
 
@@ -182,31 +181,6 @@ uv pip install --python .venv-grace/bin/python -r requirements-grace-gpu.txt
 | `mace` | `.venv-mace` | mace-torch 0.3.16 / torch 2.2.1+cu118 | MACE-MPA-0 medium | 3/3/1 | -4.237345 | 9.35 s |
 | `orb` | `.venv` | orb-models 0.5.5 / torch 2.6.0+cu118 | Orb-v3-direct-20-omat | 3/3/1 | -4.314583 | 20.18 s |
 
-#### MLIP CPU/GPU 测试
-
-```bash
-# CPU 冒烟测试
-uv run main/test_mlips.py --device cpu
-
-# GPU 测试（服务器上执行；--relax-steps 可选）
-uv run main/test_mlips.py --device cuda --relax-steps 2
-```
-
-默认测试完整的掺杂流程：
-
-```text
-base   main/basestru/Li6PS5Cl.cif
-target Li6PS4ClO
-host   S -> dopant O
-生成 3 个候选 -> 单点能筛选 -> 取 Top-1 做弛豫
-```
-
-结果写到 `output/testgpu/`：
-
-- `summary.csv` / `summary.json`：各后端汇总
-- `<backend>/summary.json`、`best_structure.cif`、`ranking.csv`
-- `logs/<backend>.log`：完整运行日志
-
 #### GRACE GPU 环境（可选）
 
 GRACE 使用 TensorFlow，和主环境的 PyTorch CUDA 11.8 栈不是同一套 CUDA。
@@ -257,7 +231,6 @@ GenerateStru/
 │   ├── structure_ordering/  # 无序→有序结构搜索
 │   ├── property_calculation/ # 性质计算（气氛稳定性）
 │   ├── summarize_results.py # 批量结果汇总
-│   ├── test_mlips.py        # MLIP 冒烟测试
 │   └── basestru/            # 本地基体 CIF
 └── output/                  # 结果
 ```
@@ -297,7 +270,7 @@ Li5.5PS4.5Cl1.5	Li6PS5Cl
 
 ### 4.2 通用 profile
 
-`profiles/default.json` 现在是**完整可调参数模板**，实际用户通常只需要改这一份文件。
+`profiles/default.jsonc` 现在是**完整可调参数模板**，实际用户通常只需要改这一份文件。
 profile 支持 `//` 和 `/* */` 注释（JSONC），可以直接在字段后写说明。所有运行默认值
 都放在 `defaults` 中：
 
@@ -306,7 +279,6 @@ profile 支持 `//` 和 `/* */` 注释（JSONC），可以直接在字段后写�
   "input": "formula/LPSC-exp.tsv",
   "output_root": "output/LPSC-exp",
   "log": null,
-  "require_local_base": false,
   "label": null,
   "defaults": {
     "n_candidates": 200,
@@ -328,7 +300,7 @@ profile 支持 `//` 和 `/* */` 注释（JSONC），可以直接在字段后写�
     "substitution_sampler": "random",
     "max_supercell_atoms": 2000,
     "min_formula_units": 0,
-    "allow_stoichiometry_approximation": true,
+    "allow_stoichiometry_approximation": false,
     "stoichiometry_tolerance": 0.03,
     "n_samples": 30000,
     "min_distance": 1.8,
@@ -352,7 +324,6 @@ profile 支持 `//` 和 `/* */` 注释（JSONC），可以直接在字段后写�
 | `tasks` | 内联任务列表，每项为 `{"formula": "...", "base": "..."}`；提供后可省略 `input` |
 | `output_root` | 输出根目录，相对项目根目录 |
 | `log` | 实时日志路径；`null` 表示使用 `<output_root>/run.log` |
-| `require_local_base` | 父体必须来自本地 CIF 或同批次已生成任务 |
 | `label` | 只运行指定 base 化学式；`null` 表示不过滤 |
 
 `defaults` 字段：
@@ -446,7 +417,7 @@ uv run main/generate_stru.py \
 
 ```bash
 uv run main/batch_generate.py \
-  --profile profiles/default.json \
+  --profile profiles/default.jsonc \
   --dry-run
 ```
 
@@ -456,14 +427,14 @@ uv run main/batch_generate.py \
 
 ```bash
 uv run main/batch_generate.py \
-  --profile profiles/default.json
+  --profile profiles/default.jsonc
 ```
 
 ### 5.4 只跑指定任务
 
 ```bash
 uv run main/batch_generate.py \
-  --profile profiles/default.json \
+  --profile profiles/default.jsonc \
   --only Li5.7PS4.7Cl1.3 Li5.5PS4.5Cl1.5
 ```
 
@@ -473,7 +444,7 @@ uv run main/batch_generate.py \
 
 ```bash
 uv run main/batch_generate.py \
-  --profile profiles/default.json \
+  --profile profiles/default.jsonc \
   --only Li5.7PS4.7Cl1.3 \
   --resume
 ```
@@ -514,16 +485,27 @@ uv run main/generate_stru.py \
 ```bash
 # 报告仍然缺少哪些基体，以及依赖它们的任务
 uv run main/batch_generate.py \
-  --profile profiles/default.json \
+  --profile profiles/default.jsonc \
   --check-bases
 
-# 把 output*/<formula>/best_structure.cif 复制到 main/basestru/
+# 手动收集组成精确匹配的 best_structure.cif
 uv run main/batch_generate.py \
-  --profile profiles/default.json \
+  --profile profiles/default.jsonc \
   --sync-bases
 ```
 
-`--sync-bases` 只复制 `basestru/` 中尚不存在的文件，不会覆盖已有基体。
+每次批量运行结束时也会自动收集：只复制组成与目标化学式**精确一致**
+（元素比例 1:1）的 `best_structure.cif`，不要求弛豫收敛；近似组成的结构
+不会进入 basestru。按运行输出目录写到：
+
+```text
+main/basestru/<run_tag>/<formula>.cif
+```
+
+例如 `main/basestru/LPSC-exp_mattersim-1M/Li5.5PS4.5Cl1.5.cif`。
+`basestru/` 会递归查找子目录，因此后续任务可直接用这些 base。
+不加 `--no-collect-bases` 时自动执行；想关闭就加该参数。
+旧的 `--sync-bases` 也使用同样的精确组成过滤和分目录规则。
 
 ---
 
@@ -567,10 +549,11 @@ parent → intermediate → ... → target
 3. 阶段 1 用 `--supercell-multiplier` 扩胞；
 4. 后续阶段使用 `--scaling 1,1,1 --keep-cell` 保持同一胞大小。
 
-这样每个阶段的组成都能整数化；设置 `--min-formula-units` 后，不同阶段/目标的胞大小还会更一致，能量更可比。若最小精确倍数超过 `--max-supercell-atoms`，批量会改用预算内最大倍数，由引擎做有理逼近并报告组成偏差；偏差超过 `stoichiometry_tolerance` 时任务失败。
+这样每个阶段的组成都能精确整数化；设置 `--min-formula-units` 后，不同阶段/目标的胞大小还会更一致，能量更可比。若最小精确倍数超过 `--max-supercell-atoms`，默认会改用预算内最大倍数，由引擎做有理逼近并报告组成偏差；偏差超过 `stoichiometry_tolerance` 时任务失败。加 `--no-allow-stoichiometry-approximation` 可强制精确匹配。
 
-如果所需超胞超过 `--max-supercell-atoms`（默认 2000），任务在规划阶段就会被拒绝，
-避免跑完阶段 1 才失败。
+如果显式关闭近似（`--no-allow-stoichiometry-approximation`）且所需超胞超过
+`--max-supercell-atoms`（默认 2000），任务会在规划阶段被拒绝，避免跑完阶段 1
+才失败；默认允许近似时不拒绝。
 
 ### 6.4 自适应阶段预算
 
@@ -694,7 +677,7 @@ done_resumed / skipped_resumed
 `--max-supercell-atoms` 是 `auto` 模式的原子数预算。精确整数化超过预算时：
 
 - 默认允许改用有理逼近，并显式报告组成/取代比例偏差；
-- `--no-allow-stoichiometry-approximation` 则直接报错；
+- 加 `--no-allow-stoichiometry-approximation` 则直接报错，要求组成精确匹配；
 - 偏差超过 `--stoichiometry-tolerance`（默认 3%）仍然报错。
 
 ### 7.3 取代位点控制
@@ -808,28 +791,28 @@ relaxed_file, error
 
 ```bash
 # 规划
-uv run main/batch_generate.py --profile profiles/default.json --dry-run
+uv run main/batch_generate.py --profile profiles/default.jsonc --dry-run
 
 # 全量
-uv run main/batch_generate.py --profile profiles/default.json
+uv run main/batch_generate.py --profile profiles/default.jsonc
 
 # 指定任务 + 续跑
-uv run main/batch_generate.py --profile profiles/default.json --only Li5.7PS4.7Cl1.3 --resume
+uv run main/batch_generate.py --profile profiles/default.jsonc --only Li5.7PS4.7Cl1.3 --resume
 
 # 指定 base 化学式（需与清单中的值一致）
-uv run main/batch_generate.py --profile profiles/default.json --label Li6PS5Cl
+uv run main/batch_generate.py --profile profiles/default.jsonc --label Li6PS5Cl
 
 # 限制前 5 个
-uv run main/batch_generate.py --profile profiles/default.json --limit 5
+uv run main/batch_generate.py --profile profiles/default.jsonc --limit 5
 
 # 开启自适应预算（默认关闭，所有阶段使用固定参数）
-uv run main/batch_generate.py --profile profiles/default.json --adaptive-budget
+uv run main/batch_generate.py --profile profiles/default.jsonc --adaptive-budget
 
 # 禁止回退 Materials Project（默认允许回退）
-uv run main/batch_generate.py --profile profiles/default.json --no-mp
+uv run main/batch_generate.py --profile profiles/default.jsonc --no-mp
 
 # 检查基体
-uv run main/batch_generate.py --profile profiles/default.json --check-bases
+uv run main/batch_generate.py --profile profiles/default.jsonc --check-bases
 ```
 
 ### 单目标
@@ -931,11 +914,11 @@ Materials Project 是云端 API，不需要安装本地数据库；`mp-api` 只�
 
 ## 12. 参数分层
 
-用户日常只需要改 `profiles/default.json`。代码内部的分层是：
+用户日常只需要改 `profiles/default.jsonc`。代码内部的分层是：
 
 | 层 | 位置 | 作用 |
 | --- | --- | --- |
-| 用户配置 | `profiles/default.json` | 批量输入/输出、父体库、所有运行默认值 |
+| 用户配置 | `profiles/default.jsonc` | 批量输入/输出、全部运行默认值 |
 | 批量调度 | `main/batch_generate.py` | 读取 profile、规划阶段、拼 `generate_stru.py` 命令 |
 | 引擎参数模型 | `main/generation_params.py` | 定义 `generate_stru.py` 的参数类型、校验和 CLI |
 
@@ -959,7 +942,7 @@ params = GenerationParams(
 1. 在 `GenerationParams` 增加字段；
 2. 如果批量也要支持，把它加入 `BATCH_ENGINE_FIELDS`；
 3. 在 `build_command()` 中转发给子进程；
-4. 在 `profiles/default.json` 增加默认值；
+4. 在 `profiles/default.jsonc` 增加默认值；
 5. 更新 README。
 
 新增一个**批量专用参数**时，只需要改 `batch_generate.py` 的 parser、profile 白名单和 profile 模板。

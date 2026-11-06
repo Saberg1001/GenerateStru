@@ -16,6 +16,7 @@
     "model": "default",
     "device": "auto", // device：auto = 优先 cuda，其次cpu；cuda = NVIDIA GPU；cpu = CPU
     "substitution_sampler": "random",            // greedy = 尽量分散；random = 均匀随机
-    "max_supercell_atoms": 2000                 // 超胞原子数预算
+    "max_supercell_atoms": 2000,                 // 超胞原子数预算
+    "allow_stoichiometry_approximation": true   // true = 结构生成允许有理逼近；basestru 收集时另行校验精确组成
   }
 }

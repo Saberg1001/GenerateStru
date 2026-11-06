@@ -28,8 +28,8 @@ batch_generate.py（本文件）
    默认不再额外放大（--min-formula-units 0），只受 --max-supercell-atoms
    上限约束；通过 stage 1 的 --supercell-multiplier 应用。后续阶段用
    --scaling 1,1,1 --keep-cell 保持同一胞，保证每一步组成都是整数。
-   精确整数化超出原子预算时，退到预算允许的最大倍数，由引擎做有理逼近
-   并显式报告组成偏差。
+   默认允许有理逼近：精确整数化放不进预算时退到预算内最大倍数。
+   只有显式 --no-allow-stoichiometry-approximation 才强制精确匹配并跳过。
 3. 逐阶段调用 generate_stru.py，默认使用固定的
    --n-candidates / --n-relax / --relax-steps；默认参数为
    --fmax 0.05 --relax-optimizer FIRE --device auto。
@@ -52,8 +52,8 @@ batch_generate.py（本文件）
 Profile
 -------
 profiles/default.json 是完整模板：输入 TSV、输出根目录、批量配置和全部
-可转发的引擎默认值。项目专用 profile 可以覆盖 label / require_local_base /
-tasks，而无需修改本脚本：
+可转发的引擎默认值。项目专用 profile 可以覆盖 label / tasks，
+而无需修改本脚本：
 
     profiles/default.json  {"input": "formula/LPSC-exp.tsv",
                             "output_root": "output/LPSC-exp",
@@ -85,9 +85,13 @@ tasks，而无需修改本脚本：
 ----
 * 规划器要求 "base" 列是具体母体化学式（例如 Li6PS5Cl），不再接受
   族标签。它优先选择阶段更少且已有本地 CIF 的母体。
-* 本地 parent CIF 会在 basestru/、output/、output_local/、profile 输出根目录
-  及其 _stages/ 中查找。找不到时，除非指定 --no-mp，否则允许
-  generate_stru.py 回退到 Materials Project。
+* 本地 parent CIF 会在 basestru/（递归子目录）、output/、output_local/、
+  profile 输出根目录及其 _stages/ 中查找。找不到时，除非指定 --no-mp，
+  否则允许 generate_stru.py 回退到 Materials Project。
+* 运行结束会把组成与目标化学式精确一致（元素比例 1:1）的
+  best_structure.cif 按运行批次复制到 basestru/<run_tag>/<formula>.cif；
+  不要求弛豫收敛，近似组成的结构不会进入 basestru。
+  --no-collect-bases 可关闭。
 * 有些组成无法通过 host -> dopant + Li 补偿达到（例如部分复杂氧卤化物
   exp_073-exp_076，或电荷不平衡的 exp_056）。这些任务会以 SKIPPED 和原因
   报告，而不是被静默改变化学式。
@@ -182,10 +186,6 @@ ADAPTIVE_N_RELAX_MIN = 3
 # profile 中的内联任务列表；非 None 时可直接运行 --profile，无需 TSV。
 # 每项为 {"formula": 目标化学式, "base": 母体化学式}。
 PROFILE_TASKS: Optional[List[Dict[str, str]]] = None
-
-# 为 True 时，任务只能从已有本地 CIF 的 base 或同一 CSV 中先生成的任务开始；
-# 适合完全离线/本地运行。
-REQUIRE_LOCAL_BASE = False
 
 # 仅用于规划和 Li 电荷平衡的氧化态。
 BASE_OX = {
@@ -329,6 +329,18 @@ def formula_key(formula: str) -> Tuple[Tuple[str, float], ...]:
 
 def normalize_formula_key(text: str) -> str:
     return re.sub(r"[\s_\-]+", "", str(text)).lower()
+
+
+def formula_lookup_key(text: str):
+    """与元素顺序无关的匹配键；非化学式退回普通字符串规范化。"""
+    text = str(text).strip()
+    try:
+        counts = parse_formula(text)
+    except Exception:
+        counts = {}
+    if counts:
+        return ("formula", formula_key(text))
+    return ("text", normalize_formula_key(text))
 
 
 def formula_dirname(formula: str) -> str:
@@ -572,6 +584,7 @@ def plan_supercell_multiplier(
     base_path: Path,
     max_atoms: int,
     min_formula_units: int = 0,
+    allow_approximation: bool = True,
 ) -> Tuple[Optional[int], int, str]:
     """按整条替换路径一次算出需要的体积倍数 M（只在阶段 1 生效）。
 
@@ -582,8 +595,9 @@ def plan_supercell_multiplier(
     默认不做额外放大（min_formula_units=0）；设置该值时才把 M 乘一个
     整数因子，使超胞至少含 min_formula_units 个 f.u.。
 
-    只限制 max_atoms 上限：如果精确整数化需要超过预算，就退到预算允许的
+    默认允许近似：如果精确整数化需要超过 max_atoms，就退到预算允许的
     最大倍数，由 generate_stru.py 做有理逼近并显式报告组成偏差。
+    只有 allow_approximation=False 时才直接规划失败。
 
     返回 (M, 原子数, 错误信息)。M 为 None 表示预算内无法构造超胞。
     """
@@ -608,7 +622,14 @@ def plan_supercell_multiplier(
             max_multiplier,
         )
         if minimal is None or not exact:
-            # 精确整数化超出预算：用预算允许的最大倍数，交给引擎近似
+            if not allow_approximation:
+                return None, len(primitive) * max_multiplier, (
+                    f"规划期拒绝：阶段 {stage.base_formula} -> "
+                    f"{stage.target_formula} 在原子预算 {max_atoms} 内"
+                    "无法精确整数化；当前已禁用近似，请提高 "
+                    "--max-supercell-atoms 或调整目标组成"
+                )
+            # 允许近似时：用预算允许的最大倍数，交给引擎逼近
             approximate = True
             multiplier = max_multiplier
             break
@@ -638,6 +659,7 @@ def plan_task(
     known_targets: set,
     max_atoms: int = 2000,
     min_formula_units: int = 0,
+    allow_approximation: bool = True,
 ) -> Tuple[Optional[str], List[Stage], str]:
     """返回 (parent, stages, error)。"""
     target_counts = parse_formula(task.formula)
@@ -677,7 +699,7 @@ def plan_task(
         )
         if same_composition:
             allowed = find_base_path(parent) is not None
-            if not allowed and not REQUIRE_LOCAL_BASE:
+            if not allowed:
                 allowed = formula_key(parent) in known_targets
             if not allowed:
                 reasons.append(f"{parent}: target 与 parent 相同但无本地/CIF 来源")
@@ -736,20 +758,11 @@ def plan_task(
             base_formula = stage_target
 
         local = 2 if find_base_path(parent) is not None else 0
-        if REQUIRE_LOCAL_BASE:
-            available = 0 if (local or formula_key(parent) in known_targets) else 1
-            score = (
-                available,
-                len(stages),
-                -local,
-                sum(abs(stage.stage_charge) for stage in stages),
-            )
-        else:
-            score = (
-                len(stages),
-                -local,
-                sum(abs(stage.stage_charge) for stage in stages),
-            )
+        score = (
+            len(stages),
+            -local,
+            sum(abs(stage.stage_charge) for stage in stages),
+        )
         if best_score is None or score < best_score:
             best_score = score
             best_parent = parent
@@ -764,7 +777,11 @@ def plan_task(
         base_path = find_base_path(best_parent)
         if base_path is not None:
             multiplier, atoms, error = plan_supercell_multiplier(
-                best_stages, base_path, max_atoms, min_formula_units
+                best_stages,
+                base_path,
+                max_atoms,
+                min_formula_units,
+                allow_approximation,
             )
             if error:
                 return best_parent, best_stages, error
@@ -778,7 +795,7 @@ def plan_task(
 # ---------------------------------------------------------------------------
 
 def find_base_path(formula: str) -> Optional[Path]:
-    key = normalize_formula_key(formula)
+    key = formula_lookup_key(formula)
     name = formula_dirname(formula)
     search_dirs = [
         BASESTRU_DIR,
@@ -797,17 +814,22 @@ def find_base_path(formula: str) -> Optional[Path]:
             if path.is_file():
                 return path
         for path in directory.glob("*.cif"):
-            if normalize_formula_key(path.stem) == key:
+            if formula_lookup_key(path.stem) == key:
                 return path
         for path in directory.glob("*/best_structure.cif"):
-            if normalize_formula_key(path.parent.name) == key:
+            if formula_lookup_key(path.parent.name) == key:
                 return path
+        # basestru 允许按运行批次分子目录保存，递归查找后才进入 output
+        if directory == BASESTRU_DIR:
+            for path in BASESTRU_DIR.rglob("*.cif"):
+                if formula_lookup_key(path.stem) == key:
+                    return path
 
     stages_root = OUTPUT_ROOT / "_stages"
     if stages_root.exists():
         for path in stages_root.glob("*/*/best_structure.cif"):
             stage_name = re.sub(r"^\d+_", "", path.parent.name)
-            if normalize_formula_key(stage_name) == key:
+            if formula_lookup_key(stage_name) == key:
                 return path
     return None
 
@@ -862,9 +884,10 @@ def write_progress(path: Path, tasks: Sequence[Task]) -> None:
         try:
             with open(path, newline="", encoding="utf-8") as handle:
                 for row in csv.DictReader(handle):
-                    key = (row.get("formula") or row.get("id") or "").strip()
-                    if not key:
+                    text = (row.get("formula") or row.get("id") or "").strip()
+                    if not text:
                         continue
+                    key = formula_lookup_key(text)
                     if row.get("status") == "done_resumed":
                         row["status"] = "done"
                     elif row.get("status") == "skipped_resumed":
@@ -874,14 +897,15 @@ def write_progress(path: Path, tasks: Sequence[Task]) -> None:
             existing = {}
 
     for task in tasks:
+        task_key = formula_lookup_key(task.formula)
         # 被 --resume 跳过的任务已有完整行；保留历史计数，不要用空默认值覆盖。
         if (
             task.status in {"done_resumed", "skipped_resumed"}
-            and task.formula in existing
+            and task_key in existing
         ):
-            existing[task.formula]["id"] = task.task_id
+            existing[task_key]["id"] = task.task_id
             continue
-        existing[task.formula] = {
+        existing[task_key] = {
             "task_index": task.index,
             "id": task.task_id,
             "formula": task.formula,
@@ -1146,8 +1170,11 @@ def build_command(
         command += ["--basestru-dir", str(args.basestru_dir)]
     if not args.use_basestru:
         command += ["--no-use-basestru"]
-    if not args.allow_stoichiometry_approximation:
-        command += ["--no-allow-stoichiometry-approximation"]
+    command += [
+        "--allow-stoichiometry-approximation"
+        if args.allow_stoichiometry_approximation
+        else "--no-allow-stoichiometry-approximation"
+    ]
     if not args.relax_cell:
         command += ["--no-relax-cell"]
     return command
@@ -1404,6 +1431,7 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
                     base0,
                     args.max_supercell_atoms,
                     args.min_formula_units,
+                    args.allow_stoichiometry_approximation,
                 )
                 if error:
                     raise RuntimeError(error)
@@ -1538,7 +1566,7 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
     profile 替代了以前“每个项目写一个包装 .py”的做法。
     路径相对本脚本解析。
     """
-    global DEFAULT_CSV, OUTPUT_ROOT, REQUIRE_LOCAL_BASE
+    global DEFAULT_CSV, OUTPUT_ROOT
     global PROFILE_TASKS
 
     raw_text = Path(path).read_text(encoding="utf-8")
@@ -1569,7 +1597,9 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
             else normalize_profile_tasks(data["tasks"])
         )
     if "require_local_base" in data:
-        REQUIRE_LOCAL_BASE = bool(data["require_local_base"])
+        raise ValueError(
+            "require_local_base 已移除；base 请使用本地 CIF 或同批次任务"
+        )
 
     defaults = {
         "csv": str(DEFAULT_CSV),
@@ -1621,28 +1651,107 @@ def collect_tasks(
     return dedupe_tasks_by_formula(tasks, keep_duplicates=args.keep_duplicates)
 
 
+def default_basestru_tag(root: Path) -> str:
+    """按输出目录生成 basestru 子目录名，例如 output/LPSC-exp/mattersim-1M。"""
+    try:
+        relative = root.resolve().relative_to((PROJECT_ROOT / "output").resolve())
+        tag = "_".join(relative.parts)
+    except ValueError:
+        tag = root.name
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", tag).strip("_") or "run"
+
+
+def structure_matches_formula(cif_path: Path, formula: str) -> bool:
+    """检查 CIF 的实际组成是否与目标化学式严格一致（元素比例 1:1）。"""
+    try:
+        from pymatgen.core import Structure
+
+        structure = Structure.from_file(str(cif_path))
+        target = parse_formula(formula)
+    except Exception:
+        return False
+
+    actual = structure.composition.get_el_amt_dict()
+    if set(actual) != set(target):
+        return False
+    target_total = sum(target.values())
+    actual_total = sum(actual.values())
+    if target_total <= 0 or actual_total <= 0:
+        return False
+    return all(
+        abs(actual.get(element, 0.0) / actual_total - amount / target_total) <= 1e-4
+        for element, amount in target.items()
+    )
+
+
+def collect_exact_bases(root: Path, tag: str) -> int:
+    """把组成与目标化学式精确一致的任务复制到 basestru/<tag>/<formula>.cif。
+
+    不要求弛豫收敛，只要求 best_structure.cif 的实际元素比例与任务目标
+    完全一致；近似组成的结构不会进入 basestru。
+    """
+    progress = root / "progress.csv"
+    if not progress.is_file():
+        return 0
+
+    dest_dir = BASESTRU_DIR / tag
+    copied = 0
+    with open(progress, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            formula = (row.get("formula") or row.get("id") or "").strip()
+            status = (row.get("status") or "").strip()
+            if not formula or status not in {"done", "done_resumed", "base_done"}:
+                continue
+            if status in {"done", "done_resumed"}:
+                try:
+                    if int(float(row.get("relaxed_count") or 0)) <= 0:
+                        continue
+                except ValueError:
+                    continue
+
+            output_text = (row.get("output_dir") or "").strip()
+            output_dir = (
+                Path(output_text)
+                if output_text
+                else root / formula_dirname(formula)
+            )
+            if not output_dir.is_dir():
+                output_dir = root / formula_dirname(formula)
+            cif = output_dir / "best_structure.cif"
+            if not cif.is_file():
+                continue
+            if not structure_matches_formula(cif, formula):
+                print(
+                    f"[basestru] skip {cif}: composition != {formula}"
+                )
+                continue
+
+            dest = dest_dir / f"{formula_dirname(formula)}.cif"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cif, dest)
+            copied += 1
+            print(f"[basestru] {cif} -> {dest}")
+    return copied
+
+
 def sync_bases() -> int:
-    """把 output*/<formula>/best_structure.cif 复制到 basestru/（不存在时）。"""
-    dest_dir = BASESTRU_DIR
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    """把组成精确匹配的任务 best_structure.cif 按批次复制到 basestru/。"""
     roots = [
         PROJECT_ROOT / "output" / "output",
         PROJECT_ROOT / "output_local",
         PROJECT_ROOT / "output" / "experiment",
         OUTPUT_ROOT,
     ]
-    copied = 0
+    total = 0
     for root in roots:
         if not root.is_dir():
             continue
-        for cif in sorted(root.glob("*/best_structure.cif")):
-            dest = dest_dir / f"{cif.parent.name}.cif"
-            if dest.exists():
-                continue
-            shutil.copy2(cif, dest)
-            copied += 1
-            print(f"[basestru] {cif} -> {dest}")
-    print(f"[basestru] copied {copied} base structure(s) to {dest_dir}")
+        tag = default_basestru_tag(root)
+        copied = collect_exact_bases(root, tag)
+        if copied:
+            print(f"[basestru] {root} -> {BASESTRU_DIR / tag}: {copied} file(s)")
+        total += copied
+    print(f"[basestru] collected {total} exact base structure(s)")
     return 0
 
 
@@ -1666,6 +1775,7 @@ def check_bases(tasks: Sequence[Task], args: argparse.Namespace) -> int:
             known_targets,
             args.max_supercell_atoms,
             args.min_formula_units,
+            args.allow_stoichiometry_approximation,
         )
         if not stages:
             return
@@ -1816,7 +1926,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "JSON profile（支持 // 和 /* */ 注释）: input / tasks / output_root / "
-            "require_local_base / label / defaults. "
+            "label / defaults. "
             "input 为 TSV 清单路径；tasks 为内联任务列表（每项含 formula/base），"
             "提供后可省略 TSV。显式 --csv 优先。"
             "profiles/default.json 是包含全部可调字段的完整模板"
@@ -1831,7 +1941,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sync-bases",
         action="store_true",
-        help="Copy output*/<formula>/best_structure.cif into basestru/ and exit",
+        help="Collect exact-composition best_structure.cif into basestru/<run>/ and exit",
+    )
+    parser.add_argument(
+        "--no-collect-bases",
+        action="store_true",
+        help="Do not copy exact-composition best_structure.cif into basestru/<run>/ after a run",
     )
     parser.add_argument(
         "--check-bases",
@@ -2047,12 +2162,13 @@ def apply_previous_progress(
     if not progress_path.is_file():
         return
     with open(progress_path, newline="", encoding="utf-8") as handle:
-        rows = {
-            (row.get("formula") or row.get("id") or "").strip(): row
-            for row in csv.DictReader(handle)
-        }
+        rows = {}
+        for row in csv.DictReader(handle):
+            text = (row.get("formula") or row.get("id") or "").strip()
+            if text:
+                rows[formula_lookup_key(text)] = row
     for task in tasks:
-        previous = rows.get(task.formula)
+        previous = rows.get(formula_lookup_key(task.formula))
         if not previous:
             continue
         status = previous.get("status", "")
@@ -2141,6 +2257,7 @@ def main() -> int:
             known_targets,
             args.max_supercell_atoms,
             args.min_formula_units,
+            args.allow_stoichiometry_approximation,
         )
         task.parent = parent
         task.stages = stages
@@ -2279,6 +2396,17 @@ def main() -> int:
         logger.log(f"print-out summary: {latest_path}")
     except Exception as exc:  # 汇总失败不影响主流程
         logger.log(f"[summary] 生成汇总失败: {exc}")
+
+    if not args.no_collect_bases:
+        try:
+            tag = default_basestru_tag(OUTPUT_ROOT)
+            copied = collect_exact_bases(OUTPUT_ROOT, tag)
+            logger.log(
+                f"basestru:     {copied} exact structure(s) -> "
+                f"{BASESTRU_DIR / tag}"
+            )
+        except Exception as exc:  # 收集失败不影响主流程
+            logger.log(f"[basestru] 收集失败: {exc}")
 
     logger.close()
     return 0 if failed == 0 else 1
