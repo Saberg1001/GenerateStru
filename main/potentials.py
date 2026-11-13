@@ -81,6 +81,19 @@ DEFAULT_MODEL_BY_MLIP = {
 }
 
 
+def model_help_text() -> str:
+    parts = []
+    for mlip, choices in MODEL_CHOICES_BY_MLIP.items():
+        if mlip == "none":
+            continue
+        parts.append(f"{mlip}: {'/'.join(choices)}")
+    return (
+        "模型简称（需与 --mlip 匹配）："
+        + "；".join(parts)
+        + "；也可传存在的权重文件"
+    )
+
+
 def validate_model_choice(value):
     """校验用户输入的模型简称，也允许预置模型名或存在的权重文件。"""
     key = str(value).strip()

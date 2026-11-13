@@ -901,40 +901,6 @@ def print_symmetry_info(structure, label="structure"):
         print(f"  Wyckoff 分析失败: {exc}")
 
 
-def get_wyckoff_report(structure, symprec=1e-3):
-    """
-    返回 JSON 可序列化的 Wyckoff 信息。
-    """
-    report = []
-
-    try:
-        sga, labels = site_wyckoff_labels(structure, symprec=symprec)
-
-        for i, site in enumerate(structure.sites):
-            report.append(
-                {
-                    "index": i,
-                    "element": str(site.specie),
-                    "wyckoff": labels[i],
-                    "frac_coords": np.round(
-                        site.frac_coords, 6
-                    ).tolist(),
-                }
-            )
-
-        return {
-            "spacegroup": sga.get_space_group_symbol(),
-            "spacegroup_number": sga.get_space_group_number(),
-            "sites": report,
-        }
-
-    except Exception as exc:
-        return {
-            "error": str(exc),
-            "sites": report,
-        }
-
-
 # ------------------------------------------------------------
 # 化学计量和电荷补偿
 # ------------------------------------------------------------
@@ -1584,8 +1550,16 @@ def build_mattersim_potential(device="auto", load_path=None):
     return create_potential("mattersim", device=device, model=load_path)
 
 
+_POTENTIAL_CACHE = {}
+
+
 def build_potential(mlip="mattersim", device="auto", load_path=None):
-    return create_potential(mlip, device=device, model=load_path)
+    key = (str(mlip), str(device), str(load_path))
+    if key not in _POTENTIAL_CACHE:
+        _POTENTIAL_CACHE[key] = create_potential(
+            mlip, device=device, model=load_path
+        )
+    return _POTENTIAL_CACHE[key]
 
 
 def screen_structures(potential, structures, batch_size=8):
@@ -2004,11 +1978,10 @@ def generate_candidates(
 
 
 def load_screening(path, fingerprint):
-    """
-    读取单点能筛选结果（断点续跑）。
+    """从 ranking.csv 读取已完成单点能（断点续跑）。
 
-    只接受 fingerprint 与当前 ML 设置一致的行，因此改过 --model /
-    --fmax 等参数后旧能量会被自动忽略并重算，无需删除文件。
+    ranking.csv 的 initial_energy_* / ml_fingerprint 列已经包含筛选结果，
+    因此不再单独维护 screening.csv。
     """
     path = Path(path)
     if not path.exists():
@@ -2018,14 +1991,21 @@ def load_screening(path, fingerprint):
     stale = 0
     with path.open(encoding="utf-8", newline="") as stream:
         for row in csv.DictReader(stream):
-            if row.get("fingerprint", "") != fingerprint:
+            row_fingerprint = (
+                row.get("ml_fingerprint")
+                or row.get("candidate_fingerprint")
+                or ""
+            )
+            if row_fingerprint != fingerprint:
                 stale += 1
+                continue
+            if not row.get("candidate_id") or not row.get("initial_energy_ev"):
                 continue
             index = int(row["candidate_id"])
             records[index] = {
                 "candidate_id": index,
-                "energy": float(row["energy_ev"]),
-                "energy_per_atom": float(row["energy_per_atom_ev"]),
+                "energy": float(row["initial_energy_ev"]),
+                "energy_per_atom": float(row["initial_energy_per_atom_ev"]),
             }
 
     if stale:
@@ -2033,53 +2013,6 @@ def load_screening(path, fingerprint):
             f"[Screen] 忽略 {stale} 条与当前 ML 设置不匹配的旧筛选结果"
         )
     return records
-
-
-def write_screening(path, records, fingerprint):
-    """
-    写入单点能结果（原子写）。
-
-    与旧版本不同，这里会**保留其它 fingerprint 的旧行**：改过
-    --model / --fmax 等设置再改回来时，之前的单点能仍然可用，
-    不必整批重算。合并键是 (fingerprint, candidate_id)。
-    """
-    path = Path(path)
-    fields = ["candidate_id", "energy_ev", "energy_per_atom_ev", "fingerprint"]
-
-    merged = {}
-    if path.exists():
-        with path.open(encoding="utf-8", newline="") as stream:
-            for row in csv.DictReader(stream):
-                row_fingerprint = row.get("fingerprint", "")
-                if row_fingerprint == fingerprint:
-                    # 当前设置的结果下面会用内存里的最新值覆盖
-                    continue
-                if not row.get("candidate_id"):
-                    continue
-                merged[(row_fingerprint, int(row["candidate_id"]))] = {
-                    "candidate_id": int(row["candidate_id"]),
-                    "energy_ev": row.get("energy_ev", ""),
-                    "energy_per_atom_ev": row.get(
-                        "energy_per_atom_ev", ""
-                    ),
-                    "fingerprint": row_fingerprint,
-                }
-
-    for index in sorted(records):
-        merged[(fingerprint, index)] = {
-            "candidate_id": index,
-            "energy_ev": records[index]["energy"],
-            "energy_per_atom_ev": records[index]["energy_per_atom"],
-            "fingerprint": fingerprint,
-        }
-
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        for key in sorted(merged, key=lambda item: (item[1], item[0])):
-            writer.writerow(merged[key])
-    temporary.replace(path)
 
 
 def load_relaxations(indices, relaxed_dir, fingerprint):
@@ -2176,9 +2109,9 @@ def build_parser():
     return parser
 
 
-def main():
+def main(argv=None, *, switch_env=False):
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         validate_model_for_mlip(args.mlip, args.model)
@@ -2187,7 +2120,8 @@ def main():
 
     args.model_choice = args.model or "default"
     args.model = expand_model_choice(args.mlip, args.model)
-    ensure_mlip_env(args.mlip)
+    if switch_env:
+        ensure_mlip_env(args.mlip)
 
     if args.n_candidates <= 0:
         raise ValueError("--n-candidates 必须为正整数")
@@ -2224,6 +2158,14 @@ def main():
         base_file,
         mp_doc,
     ) = resolve_base_structure(args)
+
+    # Normalize all input sources so site matching uses plain element symbols.
+    if any(
+        getattr(specie, "oxi_state", None) is not None
+        for specie in base_structure.species
+    ):
+        base_structure = base_structure.remove_oxidation_states()
+        print("[BaseStru] 检测到氧化态，已移除，后续按元素符号匹配位点")
 
     if args.base_formula is None:
         args.base_formula = base_structure.composition.reduced_formula
@@ -2489,26 +2431,6 @@ def main():
     # Step 5: Wyckoff 信息
     # --------------------------------------------------------
 
-    wyckoff_report = get_wyckoff_report(primitive)
-
-    with open(
-        output_dir / "wyckoff_report.json",
-        "w",
-        encoding="utf-8",
-    ) as f:
-        json.dump(
-            wyckoff_report,
-            f,
-            indent=2,
-            ensure_ascii=False,
-        )
-
-    if "error" in wyckoff_report:
-        print(
-            f"[Wyckoff] 分析失败（已跳过）: "
-            f"{wyckoff_report['error']}"
-        )
-
     # --------------------------------------------------------
     # Step 6: 几何间隙搜索
     # --------------------------------------------------------
@@ -2545,7 +2467,7 @@ def main():
     )
     ml_fp = ml_fingerprint(args, candidate_fingerprint)
     candidate_dir = output_dir / "candidates"
-    screening_file = output_dir / "screening.csv"
+    ranking_file = output_dir / "ranking.csv"
     relaxed_dir = output_dir / "relaxed"
 
     # 候选池距离矩阵在所有候选之间复用，只算一次
@@ -2698,7 +2620,7 @@ def main():
         priority_substitution_indices=priority_substitution_indices,
     )
 
-    # 说明：这里不再删除旧的 screening.csv / relaxed/。
+    # 说明：筛选结果复用 ranking.csv 的 initial_energy_* 列；relaxed/ 继续保留。
     # 旧结果是否有效由 fingerprint 逐条校验（load_screening /
     # load_relaxations），指纹一致的候选与结果会被原样复用，
     # 因此不会因为个别文件缺失而丢掉昂贵的弛豫结果。
@@ -2719,7 +2641,7 @@ def main():
     use_ml = args.mlip != "none"
 
     if use_ml:
-        screening = load_screening(screening_file, ml_fp)
+        screening = load_screening(ranking_file, ml_fp)
         pending = [index for index in all_ids if index not in screening]
 
         if not pending:
@@ -2755,8 +2677,6 @@ def main():
                         "energy": energy,
                         "energy_per_atom": energy_per_atom,
                     }
-
-                write_screening(screening_file, screening, ml_fp)
 
                 done = len(screening) - initial_done
                 elapsed = max(time.monotonic() - started, 1e-9)
@@ -2848,7 +2768,7 @@ def main():
 
             for index, result in zip(chunk, results):
                 # 把写出的 cif 路径写回内存记录，保证首次运行与续跑
-                # 生成的 ranking.csv / results.json 字段一致
+                # 生成的 ranking.csv 字段一致
                 relaxed_file = write_relaxation(
                     result, index, relaxed_dir, ml_fp
                 )
@@ -2935,9 +2855,10 @@ def main():
         "relaxed_energy_per_atom_ev",
         "relaxed_rank",
         "relaxed_file",
+        "candidate_fingerprint",
+        "ml_fingerprint",
         "error",
     ]
-    ranking_file = output_dir / "ranking.csv"
     temporary = ranking_file.with_suffix(".csv.tmp")
     with temporary.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=ranking_fields)
@@ -2967,6 +2888,8 @@ def main():
                     ),
                     "relaxed_rank": relaxed_ranks.get(index, ""),
                     "relaxed_file": relaxed.get("relaxed_file", ""),
+                    "candidate_fingerprint": candidate_fingerprint,
+                    "ml_fingerprint": ml_fp,
                     "error": relaxed.get("error", ""),
                 }
             )
@@ -3011,56 +2934,6 @@ def main():
 
     write_json_atomic(output_dir / "summary.json", summary)
 
-    write_json_atomic(
-        output_dir / "results.json",
-        {
-            "base_source": base_source,
-            "base_material_id": base_material_id,
-            "base_structure_file": base_file,
-            "base_formula": args.base_formula,
-            "target_formula": args.target_formula,
-            "host": args.host,
-            "dopant": args.dopant,
-            "compensating_element": args.compensating_element,
-            "scaling": scaling,
-            "candidate_fingerprint": candidate_fingerprint,
-            "ml_fingerprint": ml_fp,
-            "composition_calculation": numbers,
-            "wyckoff_report": wyckoff_report,
-            "run_config": run_config,
-            "candidates": [
-                {
-                    "candidate_id": index,
-                    "file": records_by_id[index]["file"],
-                    "substitution_indices": records_by_id[index][
-                        "substitution_indices"
-                    ],
-                    "interstitial_sites": records_by_id[index][
-                        "interstitial_sites"
-                    ],
-                    "removed_indices": records_by_id[index].get(
-                        "removed_indices", []
-                    ),
-                    "formula": records_by_id[index][
-                        "structure"
-                    ].composition.formula,
-                }
-                for index in all_ids
-            ],
-            "screening": [screening[index] for index in sorted(screening)],
-            "relaxation": [
-                {
-                    key: value
-                    for key, value in relaxations[index].items()
-                    if key != "structure"
-                }
-                for index in sorted(relaxations)
-            ],
-            "ranking": final_order,
-            "best_candidate": summary,
-        },
-    )
-
     print("\n==============================")
     print("Summary")
     print("==============================")
@@ -3069,4 +2942,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(switch_env=True)

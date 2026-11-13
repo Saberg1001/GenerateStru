@@ -37,9 +37,8 @@ batch_generate.py（本文件）
    最终阶段写入 <output-root>/<target formula>/，中间阶段写入
    <output-root>/_stages/。
 4. 写实时日志和机器可读的 progress.csv。
-5. 每次运行结束打印并保存逐目标汇总（candidates / screened / relaxed /
-   converged / best energy），写入 <output-root>/summary.log 和
-   <output-root>/print-out-summary.log。
+5. 每次运行结束在 run.log 中打印总览；逐目标明细见 progress.csv、
+   <target>/summary.json 和 <target>/ranking.csv。
 
 日志刻意复用 generate_stru.py 打印的同一批行：
     [BaseStru]       基体结构来源
@@ -123,14 +122,22 @@ except ImportError:  # imported as main.batch_generate
     from main.mlip_env import resolve_mlip_python
 
 try:
-    from potentials import validate_model_choice, validate_model_for_mlip
+    from potentials import (
+        MLIP_CHOICES,
+        validate_model_choice,
+        validate_model_for_mlip,
+    )
 except ImportError:  # imported as main.batch_generate
-    from main.potentials import validate_model_choice, validate_model_for_mlip
+    from main.potentials import (
+        MLIP_CHOICES,
+        validate_model_choice,
+        validate_model_for_mlip,
+    )
 
 try:
-    from generation_params import add_engine_arguments, parse_model_choice
+    from generation_params import add_engine_arguments
 except ImportError:  # imported as main.batch_generate
-    from main.generation_params import add_engine_arguments, parse_model_choice
+    from main.generation_params import add_engine_arguments
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
@@ -139,19 +146,50 @@ GENERATE = SCRIPT_DIR / "generate_stru.py"
 DEFAULT_CSV = PROJECT_ROOT / "formula" / "LPSC-exp.tsv"
 BASESTRU_DIR = SCRIPT_DIR / "basestru"
 OUTPUT_ROOT = PROJECT_ROOT / "output" / "LPSC-exp"
+PROPERTY_DIR = SCRIPT_DIR / "property_calculation"
+if str(PROPERTY_DIR) not in sys.path:
+    sys.path.insert(0, str(PROPERTY_DIR))
+try:
+    from run_property import (
+        find_local as find_local_structure,
+        mp_lookup as mp_lookup_structure,
+        parse_structure as parse_property_structure,
+        resolve_api_key as resolve_property_api_key,
+    )
+except ImportError:  # imported as main.batch_generate
+    from property_calculation.run_property import (
+        find_local as find_local_structure,
+        mp_lookup as mp_lookup_structure,
+        parse_structure as parse_property_structure,
+        resolve_api_key as resolve_property_api_key,
+    )
 
-N_CANDIDATES = 200
-N_RELAX = 10
-FMAX = 0.05
-RELAX_STEPS = 1000
-RELAX_OPTIMIZER = "FIRE"
-MLIP = "mattersim"
-DEVICE = "auto"
+from property_jobs import (
+    PropertyJob,
+    job_is_done,
+    read_json as read_property_json,
+    validate_result as validate_property_result,
+    write_job_status,
+    write_json_atomic as write_property_json_atomic,
+    write_property_indexes,
+)
+
+
 S_HALOGEN_FILTER = "free-anion-prefer"
 
 # 批量入口额外开放给 profile/CLI 的引擎参数。这些字段不在 batch 自己的
 # 固定参数列表里，但会原样转发给每个 generate_stru.py 子进程。
 BATCH_ENGINE_FIELDS = (
+    "n_candidates",
+    "n_relax",
+    "fmax",
+    "relax_steps",
+    "relax_optimizer",
+    "mlip",
+    "model",
+    "device",
+    "max_supercell_atoms",
+    "min_formula_units",
     "host_wyckoff",
     "host_framework_element",
     "host_framework_cutoff",
@@ -176,6 +214,26 @@ BATCH_ENGINE_FIELDS = (
 BATCH_ENGINE_DEFAULTS = {
     "host_framework_element": "P,Si,Ge,Sn,As,Sb",
     "substitution_sampler": "random",
+    "max_supercell_atoms": 2000,
+}
+
+BATCH_ENGINE_HELP = {
+    "n_candidates": "基准候选数；自适应预算会按阶段位置和超胞原子数缩放",
+    "n_relax": "基准弛豫候选数；自适应预算会按阶段位置和超胞原子数缩放",
+    "relax_steps": "基准弛豫步数；自适应预算只增不减",
+    "mlip": (
+        "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
+        "none 只生成结构（不筛选、不弛豫）。MACE/Orb 会自动使用各自环境"
+    ),
+    "max_supercell_atoms": (
+        "超胞原子数预算（最终超胞按整条替换路径一次扩胞）；"
+        "小掺杂量还会自动提高到至少 1500"
+    ),
+    "min_formula_units": (
+        "每个目标至少扩到这么多 f.u.（默认 0，不做额外放大）。"
+        "体积倍数取整条替换路径所需最小倍数的整数倍，组成仍精确；"
+        "增大该值可统一胞大小、提高能量可比性"
+    ),
 }
 
 # 自适应阶段预算：小/早期阶段筛选更宽、弛豫更多；大/后期阶段弛豫更少但步数更多。
@@ -186,31 +244,20 @@ ADAPTIVE_N_RELAX_MIN = 3
 # profile 中的内联任务列表；非 None 时可直接运行 --profile，无需 TSV。
 # 每项为 {"formula": 目标化学式, "base": 母体化学式}。
 PROFILE_TASKS: Optional[List[Dict[str, str]]] = None
+PROFILE_PROPERTIES: Optional[Dict] = None
 
-# 仅用于规划和 Li 电荷平衡的氧化态。
-BASE_OX = {
-    "Li": 1,
+# 仅用于规划和 Li 电荷平衡的价态覆盖。
+# pymatgen 的 common_oxidation_states 返回多个候选，且首候选对 P/Fe/W 等
+# 不一定是本项目需要的价态；这里只覆盖这些元素，其余直接走 pymatgen。
+PREFERRED_OX = {
     "P": 5,
     "As": 5,
     "Sb": 5,
     "Si": 4,
     "Sn": 4,
     "Ge": 4,
-    "Zr": 4,
-    "Al": 3,
     "Fe": 3,
-    "In": 3,
-    "Y": 3,
-    "Zn": 2,
-    "Ca": 2,
     "W": 5,
-    "S": -2,
-    "O": -2,
-    "Se": -2,
-    "Cl": -1,
-    "Br": -1,
-    "I": -1,
-    "F": -1,
     "H": 1,
 }
 
@@ -248,8 +295,8 @@ def _common_oxidation_states(symbol: str) -> Tuple[int, ...]:
 def _oxidation_candidates(symbol: str) -> Tuple[int, ...]:
     """项目偏好价态优先，随后补充 pymatgen 的常见价态。"""
     preferred: List[int] = []
-    if symbol in BASE_OX:
-        preferred.append(BASE_OX[symbol])
+    if symbol in PREFERRED_OX:
+        preferred.append(PREFERRED_OX[symbol])
     preferred.extend(AMBIGUOUS_OX.get(symbol, ()))
     candidates = list(dict.fromkeys(preferred + list(_common_oxidation_states(symbol))))
     if not candidates and symbol in NOBLE_GASES:
@@ -451,6 +498,8 @@ class Task:
     output_dir: Optional[Path] = None
     supercell_multiplier: Optional[int] = None
     supercell_atoms: Optional[int] = None
+    base_structure: Optional[str] = None
+    structure: Optional[str] = None
 
     def stage_details(self) -> str:
         if not self.stages:
@@ -698,7 +747,7 @@ def plan_task(
             for element in set(parent_counts) | set(target_counts)
         )
         if same_composition:
-            allowed = find_base_path(parent) is not None
+            allowed = find_task_base_path(task, parent) is not None
             if not allowed:
                 allowed = formula_key(parent) in known_targets
             if not allowed:
@@ -717,7 +766,7 @@ def plan_task(
                 stage_charge=0.0,
                 base_only=True,
             )
-            local = 2 if find_base_path(parent) is not None else 0
+            local = 2 if find_task_base_path(task, parent) is not None else 0
             if local:
                 # 本地已有 CIF 的 base 最理想。
                 score = (0, -local, 0.0)
@@ -757,7 +806,7 @@ def plan_task(
             )
             base_formula = stage_target
 
-        local = 2 if find_base_path(parent) is not None else 0
+        local = 2 if find_task_base_path(task, parent) is not None else 0
         score = (
             len(stages),
             -local,
@@ -774,7 +823,7 @@ def plan_task(
     # 规划期就把最终超胞大小算出来：多阶段掺杂只在阶段 1 扩胞一次，后续阶段
     # 固定 1,1,1。超出原子预算的在这里直接拒绝，避免白跑阶段 1 之后才崩。
     if best_stages and not any(stage.base_only for stage in best_stages):
-        base_path = find_base_path(best_parent)
+        base_path = find_task_base_path(task, best_parent)
         if base_path is not None:
             multiplier, atoms, error = plan_supercell_multiplier(
                 best_stages,
@@ -831,7 +880,20 @@ def find_base_path(formula: str) -> Optional[Path]:
             stage_name = re.sub(r"^\d+_", "", path.parent.name)
             if formula_lookup_key(stage_name) == key:
                 return path
-    return None
+def find_task_base_path(task: Task, formula: Optional[str] = None) -> Optional[Path]:
+    """Resolve the explicit parent CIF before searching local/MP sources."""
+    base_formula = formula or task.label
+    if task.base_structure and formula_key(base_formula) == formula_key(task.label):
+        path = Path(task.base_structure).expanduser()
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        path = path.resolve()
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"显式 base_structure 不存在: {path} (task={task.task_id})"
+            )
+        return path
+    return find_base_path(base_formula)
 
 
 # ---------------------------------------------------------------------------
@@ -1320,81 +1382,6 @@ def run_base_only_stage(
     return summary
 
 
-def run_stage(
-    task: Task,
-    stage: Stage,
-    stage_index: int,
-    output_dir: Path,
-    base_path: Optional[Path],
-    args: argparse.Namespace,
-    logger: RunLogger,
-) -> Dict:
-    if stage.base_only:
-        return run_base_only_stage(task, stage, output_dir, base_path, logger)
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    raw_path = logger.raw_dir / f"{task.task_id}_stage{stage_index + 1:02d}.log"
-    budget = adaptive_stage_budget(task, stage_index, args)
-    command = build_command(
-        task, stage, stage_index, output_dir, base_path, args, budget
-    )
-
-    logger.log(
-        f"  stage {stage_index + 1}/{len(task.stages)}: "
-        f"{'base-only' if stage.base_only else f'{stage.host}->{stage.dopant} {stage.amount:g}'} "
-        f"base={stage.base_formula} -> target={stage.target_formula}"
-    )
-    logger.log(
-        f"  budget: atoms≈{task.supercell_atoms or '?'} "
-        f"n_candidates={budget['n_candidates']} "
-        f"n_relax={budget['n_relax']} "
-        f"relax_steps={budget['relax_steps']}"
-        + ("" if getattr(args, "adaptive_budget", False) else " (fixed)")
-    )
-    logger.log(f"  output: {output_dir}")
-    logger.log(f"  command: {' '.join(command)}")
-
-    started = time.time()
-    with open(raw_path, "w", encoding="utf-8") as raw:
-        process = subprocess.Popen(
-            command,
-            cwd=str(SCRIPT_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        assert process.stdout is not None
-        for line in process.stdout:
-            raw.write(line)
-            raw.flush()
-            parse_child_line(line, logger)
-        returncode = process.wait()
-
-    elapsed = time.time() - started
-    if returncode != 0:
-        raise RuntimeError(
-            f"generate_stru.py 退出码 {returncode}，原始输出见 {raw_path}"
-        )
-
-    summary_path = output_dir / "summary.json"
-    if not summary_path.is_file():
-        raise RuntimeError(f"没有生成 summary.json: {summary_path}")
-    summary = read_json(summary_path)
-    logger.log(
-        f"  stage done in {elapsed:.1f}s: "
-        f"candidates={summary.get('candidate_count', 0)} "
-        f"screened={summary.get('screened_count', 0)} "
-        f"selected={summary.get('selected_for_relaxation', 0)} "
-        f"relaxed={summary.get('relaxed_count', 0)} "
-        f"converged={summary.get('converged_count', 0)} "
-        f"best_E/atom={summary.get('best_energy_per_atom_ev')}"
-    )
-    if summary.get("relaxed_count", 0) and not summary.get("converged_count", 0):
-        logger.log("  WARNING: 本阶段没有任何结构达到力收敛标准")
-    return summary
-
-
 def task_output_dir(task: Task) -> Path:
     return OUTPUT_ROOT / formula_dirname(task.formula)
 
@@ -1424,7 +1411,7 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
             and task.stages
             and not task.stages[0].base_only
         ):
-            base0 = find_base_path(task.stages[0].base_formula)
+            base0 = find_task_base_path(task, task.stages[0].base_formula)
             if base0 is not None:
                 multiplier, atoms, error = plan_supercell_multiplier(
                     task.stages,
@@ -1448,10 +1435,11 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
                         f"（≈{atoms} 原子）"
                     )
 
+        stage_jobs: List[Dict] = []
         for stage_index, stage in enumerate(task.stages):
             output_dir = stage_output_dir(task, stage_index)
             if stage_index == 0:
-                base_path = find_base_path(stage.base_formula)
+                base_path = find_task_base_path(task, stage.base_formula)
             else:
                 base_path = previous_best
             if base_path is None and args.no_mp:
@@ -1463,23 +1451,91 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
                     f"  base {stage.base_formula} 本地不存在，将回退 Materials Project"
                 )
 
-            summary = run_stage(
-                task,
-                stage,
-                stage_index,
-                output_dir,
-                base_path,
-                args,
-                logger,
-            )
-            task.stage_results.append(summary)
+            if stage.base_only:
+                run_base_only_stage(
+                    task, stage, output_dir, base_path, logger
+                )
+                if stage_index < len(task.stages) - 1:
+                    previous_best = output_dir / "best_structure.cif"
+                continue
 
+            budget = adaptive_stage_budget(task, stage_index, args)
+            command = build_command(
+                task, stage, stage_index, output_dir, base_path, args, budget
+            )
+            logger.log(
+                f"  stage {stage_index + 1}/{len(task.stages)}: "
+                f"{stage.host}->{stage.dopant} {stage.amount:g} "
+                f"base={stage.base_formula} -> target={stage.target_formula}"
+            )
+            logger.log(
+                f"  budget: atoms≈{task.supercell_atoms or '?'} "
+                f"n_candidates={budget['n_candidates']} "
+                f"n_relax={budget['n_relax']} "
+                f"relax_steps={budget['relax_steps']}"
+                + ("" if getattr(args, "adaptive_budget", False) else " (fixed)")
+            )
+            logger.log(f"  output: {output_dir}")
+            logger.log(f"  command: {' '.join(command)}")
+            stage_jobs.append(
+                {
+                    "stage_index": stage_index,
+                    "output_dir": str(output_dir),
+                    "argv": command[2:],
+                }
+            )
             if stage_index < len(task.stages) - 1:
                 previous_best = output_dir / "best_structure.cif"
-                if not previous_best.is_file():
-                    raise RuntimeError(
-                        f"中间阶段没有 best_structure.cif: {previous_best}"
-                    )
+
+        if stage_jobs:
+            plan_dir = OUTPUT_ROOT / "_task_plans"
+            plan_dir.mkdir(parents=True, exist_ok=True)
+            plan_path = plan_dir / f"{task.task_id}.json"
+            plan_path.write_text(
+                json.dumps({"stages": stage_jobs}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            raw_path = logger.raw_dir / f"{task.task_id}_task.log"
+            worker_python = resolve_mlip_python(
+                args.mlip, default=sys.executable
+            )
+            worker_command = [
+                worker_python,
+                str(SCRIPT_DIR / "task_worker.py"),
+                "--plan",
+                str(plan_path),
+            ]
+            logger.log(f"  worker: {' '.join(worker_command)}")
+            worker_started = time.time()
+            with open(raw_path, "w", encoding="utf-8") as raw:
+                process = subprocess.Popen(
+                    worker_command,
+                    cwd=str(SCRIPT_DIR),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert process.stdout is not None
+                for line in process.stdout:
+                    raw.write(line)
+                    raw.flush()
+                    parse_child_line(line, logger)
+                returncode = process.wait()
+            if returncode != 0:
+                raise RuntimeError(
+                    f"task_worker.py 退出码 {returncode}，原始输出见 {raw_path}"
+                )
+            logger.log(
+                f"  worker done in {time.time() - worker_started:.1f}s"
+            )
+
+        task.stage_results = []
+        for stage_index, stage in enumerate(task.stages):
+            summary_path = stage_output_dir(task, stage_index) / "summary.json"
+            if not summary_path.is_file():
+                raise RuntimeError(f"没有生成 summary.json: {summary_path}")
+            task.stage_results.append(read_json(summary_path))
 
         final = task.stage_results[-1] if task.stage_results else {}
         task.candidate_count = int(final.get("candidate_count", 0))
@@ -1567,10 +1623,15 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
     路径相对本脚本解析。
     """
     global DEFAULT_CSV, OUTPUT_ROOT
-    global PROFILE_TASKS
+    global PROFILE_TASKS, PROFILE_PROPERTIES
 
     raw_text = Path(path).read_text(encoding="utf-8")
     data = json.loads(strip_json_comments(raw_text))
+    if "bases" in data:
+        raise ValueError(
+            "顶层 bases/base 性质批处理已移除；target 请使用 tasks，"
+            "已有 CIF 请用 run_property.py --structure"
+        )
     defaults_block = data.get("defaults") or {}
     if "parent_library" in data:
         raise ValueError(
@@ -1591,11 +1652,19 @@ def apply_profile(parser: argparse.ArgumentParser, path: Path) -> None:
         DEFAULT_CSV = (PROJECT_ROOT / data["input"]).resolve()
     if data.get("output_root"):
         OUTPUT_ROOT = (PROJECT_ROOT / data["output_root"]).resolve()
+    profile_properties_only = bool(data.get("properties_only", False))
+    cli_properties_only = "--properties-only" in sys.argv
     if "tasks" in data:
         PROFILE_TASKS = (
             None if data["tasks"] is None
-            else normalize_profile_tasks(data["tasks"])
+            else normalize_profile_tasks(
+                data["tasks"],
+                require_base=not (profile_properties_only or cli_properties_only),
+            )
         )
+    PROFILE_PROPERTIES = data.get("properties")
+    if "properties_only" in data:
+        parser.set_defaults(properties_only=profile_properties_only)
     if "require_local_base" in data:
         raise ValueError(
             "require_local_base 已移除；base 请使用本地 CIF 或同批次任务"
@@ -1763,6 +1832,7 @@ def check_bases(tasks: Sequence[Task], args: argparse.Namespace) -> int:
         by_formula.setdefault(formula_key(task.formula), task)
 
     missing: Dict[str, List[str]] = {}
+    errors: List[str] = []
     checked = set()
 
     def resolve(task: Task, stack: frozenset) -> None:
@@ -1770,17 +1840,21 @@ def check_bases(tasks: Sequence[Task], args: argparse.Namespace) -> int:
         if key in checked or task.status.startswith("skipped"):
             return
         checked.add(key)
-        _parent, stages, _error = plan_task(
-            task,
-            known_targets,
-            args.max_supercell_atoms,
-            args.min_formula_units,
-            args.allow_stoichiometry_approximation,
-        )
-        if not stages:
-            return
-        base = stages[0].base_formula
-        if find_base_path(base) is not None:
+        try:
+            _parent, stages, _error = plan_task(
+                task,
+                known_targets,
+                args.max_supercell_atoms,
+                args.min_formula_units,
+                args.allow_stoichiometry_approximation,
+            )
+            if not stages:
+                return
+            base = stages[0].base_formula
+            if find_task_base_path(task, base) is not None:
+                return
+        except (OSError, ValueError) as exc:
+            errors.append(f"{task.task_id}: {exc}")
             return
         dependency = by_formula.get(formula_key(base))
         if (
@@ -1795,13 +1869,15 @@ def check_bases(tasks: Sequence[Task], args: argparse.Namespace) -> int:
     for task in tasks:
         resolve(task, frozenset())
 
-    if not missing:
+    if not missing and not errors:
         print(f"all bases ready ({len(tasks)} tasks)")
         return 0
 
     print(f"missing {len(missing)} base structure(s):")
     for formula, task_ids in sorted(missing.items()):
         print(f"  {formula:30s} <- {', '.join(task_ids)}")
+    for error in errors:
+        print(f"  {error}")
     return 1
 
 
@@ -1827,25 +1903,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--log", default=None, help="实时日志文件路径")
     parser.add_argument(
-        "--n-candidates",
-        type=int,
-        default=N_CANDIDATES,
-        help="基准候选数；自适应预算会按阶段位置和超胞原子数缩放",
-    )
-    parser.add_argument(
-        "--n-relax",
-        type=int,
-        default=N_RELAX,
-        help="基准弛豫候选数；自适应预算会按阶段位置和超胞原子数缩放",
-    )
-    parser.add_argument("--fmax", type=float, default=FMAX)
-    parser.add_argument(
-        "--relax-steps",
-        type=int,
-        default=RELAX_STEPS,
-        help="基准弛豫步数；自适应预算只增不减",
-    )
-    parser.add_argument(
         "--adaptive-budget",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1867,59 +1924,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["all", "free-anion", "free-anion-prefer"],
         help="S→卤素阶段的默认位点筛选；旧 LPSC 续算可用 free-anion",
     )
-    parser.add_argument(
-        "--relax-optimizer",
-        default=RELAX_OPTIMIZER,
-        choices=["FIRE", "BFGS"],
-    )
-    parser.add_argument(
-        "--mlip",
-        default=MLIP,
-        choices=[
-            "mattersim", "mace", "chgnet", "sevenn", "grace", "orb", "none"
-        ],
-        help=(
-            "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
-            "none 只生成结构（不筛选、不弛豫）。MACE/Orb 会自动使用各自环境"
-        ),
-    )
-    parser.add_argument(
-        "--model",
-        default=None,
-        type=parse_model_choice,
-        help=(
-            "模型简称（需与 --mlip 匹配）："
-            "mattersim: default/mattersim-1m/mattersim-5m；"
-            "mace: mace-mpa-0；"
-            "chgnet: chgnet-0.3.0/chgnet-0.2.0；"
-            "sevenn: sevennet-0；grace: grace-default；orb: orb-v3；"
-            "也可传存在的权重文件"
-        ),
-    )
-    parser.add_argument("--device", default=DEVICE)
-    parser.add_argument(
-        "--max-supercell-atoms",
-        type=int,
-        default=2000,
-        help=(
-            "超胞原子数预算（最终超胞按整条替换路径一次扩胞）；"
-            "小掺杂量还会自动提高到至少 1500"
-        ),
-    )
-    parser.add_argument(
-        "--min-formula-units",
-        type=int,
-        default=0,
-        help=(
-            "每个目标至少扩到这么多 f.u.（默认 0，不做额外放大）。"
-            "体积倍数取整条替换路径所需最小倍数的整数倍，组成仍精确；"
-            "增大该值可统一胞大小、提高能量可比性"
-        ),
-    )
     add_engine_arguments(
         parser,
         defaults=BATCH_ENGINE_DEFAULTS,
         fields=BATCH_ENGINE_FIELDS,
+        help_overrides=BATCH_ENGINE_HELP,
     )
     parser.add_argument(
         "--profile",
@@ -1949,6 +1958,206 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not copy exact-composition best_structure.cif into basestru/<run>/ after a run",
     )
     parser.add_argument(
+        "--ec-window",
+        action="store_true",
+        help=(
+            "结构生成结束后，对每个 best_structure.cif 计算电化学稳定窗口 "
+            "(V vs Li/Li+)，结果写回各目标目录并汇总为 ec_window_summary.csv"
+        ),
+    )
+    parser.add_argument(
+        "--ec-window-plots",
+        action="store_true",
+        help="电化学窗口后处理同时导出相图/巨势图 PNG+DAT（较慢）",
+    )
+    parser.add_argument(
+        "--ec-window-tolerance",
+        type=float,
+        default=0.05,
+        help="电化学窗口稳定容差 (eV/atom)",
+    )
+    parser.add_argument(
+        "--thermo",
+        action="store_true",
+        help="计算形成能与相稳定性（MP 凸包），结果写回各目标目录",
+    )
+    parser.add_argument(
+        "--thermo-energy-source",
+        default="auto",
+        choices=["auto", "generated", "mp", "chgnet"],
+        help="形成能/相稳定性目标相能量来源",
+    )
+    parser.add_argument(
+        "--thermo-tolerance",
+        type=float,
+        default=0.05,
+        help="相稳定性判稳容差 (eV/atom)",
+    )
+    parser.add_argument(
+        "--ec-window-energy-source",
+        default="auto",
+        choices=["auto", "generated", "mp", "chgnet", "mace"],
+        help=(
+            "目标相能量来源：auto=有 summary 用 MLP，否则 MP/CHGNet；"
+            "generated=本次生成流程的 MLIP 能量；mp=Materials Project 同化学式条目；"
+            "chgnet=CHGNet 0K 单点能；mace=MACE 0K 单点能"
+        ),
+    )
+    parser.add_argument(
+        "--gas-stability",
+        "--water-stability",
+        dest="gas_stability",
+        action="store_true",
+        help=(
+            "结构生成结束后，对每个 best_structure.cif 计算 O2/CO2/H2O 气氛稳定性，"
+            "结果写回各目标目录并汇总为 gas_stability_summary.csv"
+        ),
+    )
+    parser.add_argument(
+        "--gas-stability-plots",
+        "--water-stability-plots",
+        dest="gas_stability_plots",
+        action="store_true",
+        help="气氛稳定性后处理同时导出柱状图",
+    )
+    parser.add_argument(
+        "--gas-stability-temperature",
+        "--water-stability-temperature",
+        dest="gas_stability_temperature",
+        type=float,
+        default=300.0,
+        help="气氛稳定性计算温度 (K)",
+    )
+    parser.add_argument(
+        "--gas-stability-gases",
+        "--water-stability-gases",
+        dest="gas_stability_gases",
+        nargs="+",
+        default=["O2", "CO2", "H2O"],
+        choices=["O2", "CO2", "H2O"],
+        help="气氛稳定性计算包含的气体",
+    )
+    parser.add_argument(
+        "--elastic",
+        action="store_true",
+        help=(
+            "结构生成结束后，用 MLIP 计算每个 best_structure.cif 的弹性常数/"
+            "杨氏模量，结果写回各目标目录并汇总为 elastic_summary.csv"
+        ),
+    )
+    parser.add_argument(
+        "--elastic-plots",
+        action="store_true",
+        help="弹性计算同时导出方向杨氏模量极坐标图",
+    )
+    parser.add_argument(
+        "--elastic-mlip",
+        default="chgnet",
+        choices=[name for name in MLIP_CHOICES if name != "none"],
+        help="弹性计算使用的 MLIP；机械性能默认 CHGNet",
+    )
+    parser.add_argument(
+        "--elastic-strain",
+        type=float,
+        default=0.005,
+        help="弹性常数有限差分应变幅度",
+    )
+    parser.add_argument(
+        "--elastic-no-relax",
+        action="store_true",
+        help="弹性计算直接使用输入结构，不做 MLIP 弛豫",
+    )
+    parser.add_argument(
+        "--msd",
+        action="store_true",
+        help=(
+            "结构生成结束后，用 MLIP 跑 NVT MD 计算 MSD/自扩散系数，"
+            "结果写回各目标目录并汇总为 msd_summary.csv"
+        ),
+    )
+    parser.add_argument(
+        "--msd-plots",
+        action="store_true",
+        help="MSD 计算同时导出 MSD-时间曲线图",
+    )
+    parser.add_argument(
+        "--msd-mlip",
+        default="chgnet",
+        choices=[name for name in MLIP_CHOICES if name != "none"],
+        help="MSD 计算使用的 MLIP；性质计算默认 CHGNet",
+    )
+    parser.add_argument(
+        "--msd-temperature",
+        type=float,
+        default=600.0,
+        help="MSD 的 MD 温度 (K)",
+    )
+    parser.add_argument(
+        "--msd-steps",
+        type=int,
+        default=10000,
+        help="MSD 生产采样步数（1 fs/步）",
+    )
+    parser.add_argument(
+        "--msd-species",
+        nargs="+",
+        default=None,
+        help="MSD 跟踪元素；默认优先 Li，否则全部元素",
+    )
+    parser.add_argument(
+        "--msd-equil-steps",
+        type=int,
+        default=1000,
+        help="MSD 平衡步数",
+    )
+    parser.add_argument(
+        "--msd-sample-interval",
+        type=int,
+        default=10,
+        help="MSD 每隔多少步记录一次",
+    )
+    parser.add_argument(
+        "--msd-ensemble",
+        default="nvt",
+        choices=["nvt", "npt", "nve"],
+        help="MSD 系综",
+    )
+    parser.add_argument(
+        "--msd-pressure-gpa",
+        type=float,
+        default=0.0,
+        help="NPT 压力 (GPa)",
+    )
+    parser.add_argument(
+        "--msd-charge",
+        type=float,
+        default=1.0,
+        help="载流子电荷数",
+    )
+    parser.add_argument(
+        "--msd-carrier-fraction",
+        type=float,
+        default=1.0,
+        help="参与导电的载流子比例",
+    )
+    parser.add_argument(
+        "--property-config",
+        default=None,
+        help="前端性质选择 JSON；包含 targets/conditions 两段",
+    )
+    parser.add_argument(
+        "--properties-only",
+        action="store_true",
+        help="跳过结构生成，只对已有目标结构计算所选性质",
+    )
+    parser.add_argument(
+        "--properties",
+        nargs="+",
+        default=None,
+        choices=["ec", "o2", "co2", "h2o", "youngs", "msd"],
+        help="目标结构的性质选择（CLI 快捷方式，等价于 property-config.targets）",
+    )
+    parser.add_argument(
         "--check-bases",
         action="store_true",
         help="Report base structures that are still missing and exit",
@@ -1976,7 +2185,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="读取 progress.csv，跳过已完成任务",
+        help="跳过有效完成结构，以及指纹匹配且结果有效的已完成性质；补算其余任务",
     )
     parser.add_argument(
         "--retry-skipped",
@@ -2044,8 +2253,10 @@ def load_tasks(path: Path, use_recommended: bool = False) -> List[Task]:
     return tasks
 
 
-def normalize_profile_tasks(raw: object) -> List[Dict[str, str]]:
-    """校验 profile 内联任务列表，返回统一的 formula/base 结构。"""
+def normalize_profile_tasks(
+    raw: object, require_base: bool = True
+) -> List[Dict[str, str]]:
+    """校验 profile 内联任务列表，返回统一的 task 结构。"""
     if not isinstance(raw, list):
         raise ValueError("profile 的 tasks 必须是列表")
     result: List[Dict[str, str]] = []
@@ -2057,8 +2268,19 @@ def normalize_profile_tasks(raw: object) -> List[Dict[str, str]]:
         if not formula:
             raise ValueError(f"tasks 第 {index} 项缺少 formula")
         if not base:
-            raise ValueError(f"tasks 第 {index} 项缺少 base")
-        result.append({"formula": formula, "base": base})
+            if require_base:
+                raise ValueError(f"tasks 第 {index} 项缺少 base")
+            base = formula
+        result.append(
+            {
+                "formula": formula,
+                "base": base,
+                "base_structure": str(
+                    item.get("base_structure") or ""
+                ).strip(),
+                "structure": str(item.get("structure") or "").strip(),
+            }
+        )
     return result
 
 
@@ -2069,6 +2291,8 @@ def load_profile_tasks(tasks_data: Sequence[Dict[str, str]]) -> List[Task]:
             task_id=item["formula"],
             formula=item["formula"],
             label=item["base"],
+            base_structure=item.get("base_structure") or None,
+            structure=item.get("structure") or None,
         )
         for index, item in enumerate(tasks_data, start=1)
     ]
@@ -2179,6 +2403,538 @@ def apply_previous_progress(
             task.error = previous.get("error", "")
 
 
+_PROPERTY_GAS_ORDER = ("O2", "CO2", "H2O")
+
+
+def _cfg_truthy(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "y"}
+    return bool(value)
+
+
+def _cfg_mapping(value) -> Dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (list, tuple, set)):
+        return {str(item): True for item in value}
+    return {}
+
+
+def _cfg_enabled(mapping: Dict, *names: str) -> bool:
+    for name in names:
+        for key in (name, name.lower(), name.upper()):
+            if key in mapping:
+                return _cfg_truthy(mapping[key])
+    return False
+
+
+def _cfg_gases(mapping: Dict) -> List[str]:
+    gases = []
+    listed = mapping.get("gases") or mapping.get("gas") or []
+    if isinstance(listed, str):
+        listed = [listed]
+
+    gas_block = mapping.get("gas_stability")
+    if isinstance(gas_block, dict):
+        listed = list(listed) + [
+            gas for gas in _PROPERTY_GAS_ORDER
+            if _cfg_truthy(gas_block.get(gas))
+        ]
+    elif isinstance(gas_block, (list, tuple, set, str)):
+        listed = list(listed) + (
+            [gas_block] if isinstance(gas_block, str) else list(gas_block)
+        )
+    elif _cfg_truthy(gas_block):
+        listed = list(listed) + list(_PROPERTY_GAS_ORDER)
+
+    for gas in listed:
+        gas = str(gas).upper()
+        if gas in _PROPERTY_GAS_ORDER and gas not in gases:
+            gases.append(gas)
+    for gas in _PROPERTY_GAS_ORDER:
+        if _cfg_enabled(mapping, gas, f"{gas}_stability") and gas not in gases:
+            gases.append(gas)
+    return [gas for gas in _PROPERTY_GAS_ORDER if gas in gases]
+
+
+def apply_property_config(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    config_override: Optional[Dict] = None,
+) -> Dict:
+    config: Dict = dict(config_override or {})
+    if args.property_config:
+        path = Path(args.property_config).expanduser()
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        if not path.is_file():
+            parser.error(f"property config 不存在: {path}")
+        try:
+            file_config = json.loads(path.read_text(encoding="utf-8"))
+            config = {**config, **file_config}
+        except Exception as exc:
+            parser.error(f"读取 property config 失败: {exc}")
+
+    targets = _cfg_mapping(config.get("targets"))
+    conditions = config.get("conditions") or {}
+    if "bases" in config:
+        parser.error(
+            "properties.bases/base 性质批处理已移除；请删除该配置，"
+            "已有 CIF 请用 run_property.py --structure"
+        )
+    if "base_energy_source" in conditions:
+        parser.error("conditions.base_energy_source 已随 base 性质批处理移除")
+    if "properties_only" in config:
+        args.properties_only = bool(config["properties_only"])
+
+    for name in args.properties or []:
+        targets[name] = True
+
+    gases = _cfg_gases(targets)
+    if gases:
+        args.gas_stability = True
+        gases_given = any(
+            token == "--gas-stability-gases"
+            or token.startswith("--gas-stability-gases=")
+            or token == "--water-stability-gases"
+            or token.startswith("--water-stability-gases=")
+            for token in sys.argv[1:]
+        )
+        current = (
+            {str(gas).upper() for gas in (args.gas_stability_gases or [])}
+            if gases_given
+            else set()
+        )
+        args.gas_stability_gases = [
+            gas for gas in _PROPERTY_GAS_ORDER if gas in current or gas in gases
+        ]
+    if _cfg_enabled(
+        targets, "mechanical_properties", "youngs_modulus", "elastic", "youngs"
+    ):
+        args.elastic = True
+    if _cfg_enabled(
+        targets, "ionic_conductivity", "conductivity", "msd", "diffusion"
+    ):
+        args.msd = True
+    if _cfg_enabled(
+        targets,
+        "thermodynamic_stability", "thermo", "phase_stability",
+        "formation_energy", "convex_hull",
+    ):
+        args.thermo = True
+    if _cfg_enabled(
+        targets, "electrochemical_window", "ec_window", "ec"
+    ):
+        args.ec_window = True
+
+    if "gas_temperature" in conditions:
+        args.gas_stability_temperature = float(conditions["gas_temperature"])
+    if "gas_pressures" in conditions:
+        args.gas_stability_pressures = {
+            str(gas).upper(): float(value)
+            for gas, value in dict(conditions["gas_pressures"]).items()
+        }
+    if "gas_energy_source" in conditions:
+        args.gas_stability_energy_source = str(conditions["gas_energy_source"])
+    if "elastic_mlip" in conditions:
+        args.elastic_mlip = str(conditions["elastic_mlip"])
+    if "elastic_strain" in conditions:
+        args.elastic_strain = float(conditions["elastic_strain"])
+    if "elastic_no_relax" in conditions:
+        args.elastic_no_relax = bool(conditions["elastic_no_relax"])
+    if "msd_mlip" in conditions:
+        args.msd_mlip = str(conditions["msd_mlip"])
+    if "msd_temperature" in conditions:
+        args.msd_temperature = float(conditions["msd_temperature"])
+    if "msd_steps" in conditions:
+        args.msd_steps = int(conditions["msd_steps"])
+    if "msd_species" in conditions:
+        args.msd_species = [str(item) for item in conditions["msd_species"]]
+    if "msd_equil_steps" in conditions:
+        args.msd_equil_steps = int(conditions["msd_equil_steps"])
+    if "msd_sample_interval" in conditions:
+        args.msd_sample_interval = int(conditions["msd_sample_interval"])
+    if "msd_ensemble" in conditions:
+        args.msd_ensemble = str(conditions["msd_ensemble"])
+    if "msd_pressure_gpa" in conditions:
+        args.msd_pressure_gpa = float(conditions["msd_pressure_gpa"])
+    if "msd_charge" in conditions:
+        args.msd_charge = float(conditions["msd_charge"])
+    if "msd_carrier_fraction" in conditions:
+        args.msd_carrier_fraction = float(conditions["msd_carrier_fraction"])
+    if "thermo_energy_source" in conditions:
+        args.thermo_energy_source = str(conditions["thermo_energy_source"])
+    if "plots" in conditions:
+        value = bool(conditions["plots"])
+        args.elastic_plots = value
+        args.msd_plots = value
+
+    if args.properties_only and not (
+        args.gas_stability or args.elastic or args.msd or args.ec_window
+        or args.thermo
+    ):
+        parser.error("--properties-only 至少需要选择一项目标性质")
+
+    args.property_conditions = conditions
+    return config
+
+
+def _selected_property_names(args: argparse.Namespace) -> List[str]:
+    enabled = {
+        "gas_stability": bool(args.gas_stability),
+        "ec_window": bool(args.ec_window),
+        "thermo_stability": bool(args.thermo),
+        "elastic": bool(args.elastic),
+        "msd": bool(args.msd),
+    }
+    order = ("gas_stability", "ec_window", "thermo_stability", "elastic", "msd")
+    return [name for name in order if enabled[name]]
+
+
+def _property_arguments(
+    property_name: str, args: argparse.Namespace
+) -> List[str]:
+    if property_name == "gas_stability":
+        command = [
+            "--energy-source",
+            str(getattr(args, "gas_stability_energy_source", "auto")),
+            "--temperature", str(args.gas_stability_temperature),
+        ]
+        for gas, value in sorted(
+            (getattr(args, "gas_stability_pressures", None) or {}).items()
+        ):
+            command += ["--pressure", f"{gas}={value}"]
+        if args.gas_stability_plots:
+            command.append("--plots")
+        return command
+    if property_name == "ec_window":
+        command = [
+            "--energy-source",
+            str(args.ec_window_energy_source),
+            "--tolerance", str(args.ec_window_tolerance),
+        ]
+        if args.ec_window_plots:
+            command.append("--plots")
+        return command
+    if property_name == "thermo_stability":
+        return [
+            "--energy-source",
+            str(args.thermo_energy_source),
+            "--tolerance", str(args.thermo_tolerance),
+        ]
+    if property_name == "elastic":
+        command = [
+            "--mlip", str(args.elastic_mlip or "chgnet"),
+            "--device", str(args.device),
+            "--strain", str(args.elastic_strain),
+        ]
+        if args.elastic_no_relax:
+            command.append("--no-relax")
+        if args.elastic_plots:
+            command.append("--plots")
+        return command
+    if property_name == "msd":
+        command = [
+            "--mlip", str(args.msd_mlip or "chgnet"),
+            "--device", str(args.device),
+            "--temperature", str(args.msd_temperature),
+            "--steps", str(args.msd_steps),
+            "--equil-steps", str(args.msd_equil_steps),
+            "--sample-interval", str(args.msd_sample_interval),
+            "--ensemble", str(args.msd_ensemble),
+            "--pressure-gpa", str(args.msd_pressure_gpa),
+            "--charge", str(args.msd_charge),
+            "--carrier-fraction", str(args.msd_carrier_fraction),
+        ]
+        if args.msd_species:
+            command += ["--species", *[str(item) for item in args.msd_species]]
+        if args.msd_plots:
+            command.append("--plots")
+        return command
+    raise ValueError(f"unknown property: {property_name}")
+
+
+def _new_property_job(
+    root: Path,
+    formula: str,
+    property_name: str,
+    structure: Path,
+    args: argparse.Namespace,
+    explicit_structure: bool = False,
+) -> Tuple[PropertyJob, bool]:
+    property_root = root / "property"
+    output_dir = property_root / formula_dirname(formula) / property_name
+    requested_gases = (
+        list(args.gas_stability_gases)
+        if property_name == "gas_stability"
+        else []
+    )
+    job = PropertyJob(
+        formula=formula,
+        property=property_name,
+        structure=structure,
+        output_dir=output_dir,
+        arguments=_property_arguments(property_name, args),
+        requested_gases=requested_gases,
+        explicit_structure=explicit_structure,
+    )
+    job.previous_status = read_property_json(job.status_path)
+    if args.resume and job_is_done(job):
+        return job, True
+    if property_name == "gas_stability" and args.resume:
+        previous = job.previous_status
+        matching = (
+            previous.get("structure_fingerprint") == job.structure_fingerprint
+            and previous.get("config_fingerprint") == job.config_fingerprint
+        )
+        if matching:
+            run_gases = []
+            for gas in requested_gases:
+                valid, _error, _details = validate_property_result(
+                    property_name, output_dir, [gas]
+                )
+                old_state = (previous.get("gases") or {}).get(gas) or {}
+                if not valid or old_state.get("status") != "done":
+                    run_gases.append(gas)
+            job.run_gases = run_gases
+            if not run_gases:
+                valid, _error, details = validate_property_result(
+                    property_name, output_dir, requested_gases
+                )
+                if valid:
+                    write_job_status(
+                        job,
+                        "done",
+                        return_code=0,
+                        gases=details.get("gases"),
+                    )
+                    return job, True
+    return job, False
+
+
+def _record_blocked_property(job: PropertyJob, message: str) -> None:
+    job.output_dir.mkdir(parents=True, exist_ok=True)
+    job.log_path.write_text(message + "\n", encoding="utf-8")
+    write_job_status(job, "failed", error=message, return_code=1)
+
+
+def run_property_tasks(
+    root: Path, tasks: List[Task], args: argparse.Namespace, logger: RunLogger
+) -> Dict[str, int]:
+    stats = {"total": 0, "done": 0, "failed": 0, "skipped": 0}
+    target_properties = _selected_property_names(args)
+    if not target_properties:
+        return stats
+
+    jobs: List[PropertyJob] = []
+    if target_properties:
+        for task in tasks:
+            output_dir = task.output_dir or task_output_dir(task)
+            structure = output_dir / "best_structure.cif"
+            for property_name in target_properties:
+                stats["total"] += 1
+                job, skipped = _new_property_job(
+                    root, task.formula, property_name, structure, args,
+                    explicit_structure=bool(task.structure),
+                )
+                if structure.is_file() and task.status in {
+                    "done", "base_done", "done_resumed", "property_ready"
+                }:
+                    if skipped:
+                        stats["done"] += 1
+                        stats["skipped"] += 1
+                    else:
+                        jobs.append(job)
+                else:
+                    message = task.error or "structure generation/preparation did not produce best_structure.cif"
+                    _record_blocked_property(job, message)
+                    stats["failed"] += 1
+
+    run_root = root / "property" / "_runs"
+    run_root.mkdir(parents=True, exist_ok=True)
+    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+    for property_name in ("gas_stability", "ec_window", "thermo_stability", "elastic", "msd"):
+        group = [job for job in jobs if job.property == property_name]
+        if not group:
+            continue
+        logger.log(f"[property] {property_name}: scheduling {len(group)} job(s)")
+        for job in group:
+            if property_name == "gas_stability":
+                previous_result = read_property_json(job.result_path)
+                if previous_result:
+                    write_property_json_atomic(
+                        job.output_dir / ".previous_gas_stability.json", previous_result
+                    )
+            write_job_status(job, "pending")
+        mlip = (
+            str(args.elastic_mlip or "chgnet") if property_name == "elastic"
+            else str(args.msd_mlip or "chgnet") if property_name == "msd"
+            else None
+        )
+        plan = {
+            "property": property_name,
+            "mlip": mlip,
+            "arguments": group[0].arguments,
+            "jobs": [job.to_dict() for job in group],
+        }
+        plan_path = run_root / f"{run_id}-{property_name}.json"
+        worker_log = run_root / f"{run_id}-{property_name}.log"
+        write_property_json_atomic(plan_path, plan)
+        interpreter = resolve_mlip_python(mlip, default=sys.executable)
+        command = [
+            interpreter,
+            str(PROPERTY_DIR / "property_worker.py"),
+            "--plan", str(plan_path),
+        ]
+        try:
+            with worker_log.open("w", encoding="utf-8") as handle:
+                process = subprocess.run(
+                    command,
+                    cwd=str(PROJECT_ROOT),
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    check=False,
+                )
+            return_code = process.returncode
+        except Exception as exc:
+            return_code = 1
+            worker_log.write_text(
+                f"worker launch failed: {type(exc).__name__}: {exc}\n",
+                encoding="utf-8",
+            )
+        for job in group:
+            status = read_property_json(job.status_path)
+            if status.get("status") == "done" and job_is_done(job):
+                stats["done"] += 1
+                logger.log(f"[property] DONE {job.formula}/{property_name}")
+                continue
+            if status.get("status") != "failed":
+                message = f"property worker exited {return_code} before completing this job; see {worker_log}"
+                _record_blocked_property(job, message)
+            else:
+                message = status.get("error") or f"property worker exited {return_code}"
+            stats["failed"] += 1
+            logger.log(
+                f"[property] FAILED {job.formula}/{property_name}: {message}"
+            )
+        logger.log(f"[property] {property_name}: worker exit={return_code}")
+
+    try:
+        job_count, material_count = write_property_indexes(root / "property")
+        logger.log(
+            f"[property-summary] jobs={job_count} materials={material_count} "
+            f"path={root / 'property'}"
+        )
+    except Exception as exc:
+        logger.log(f"[property-summary] 失败: {type(exc).__name__}: {exc}")
+    return stats
+
+
+def run_property_only_tasks(
+    root: Path, tasks: List[Task], args: argparse.Namespace, logger: RunLogger
+) -> None:
+    """Prepare target directories for property-only jobs.
+
+    Resolution order: explicit structure -> local generated result -> MP.
+    """
+    if not tasks:
+        logger.log("[property-only] 没有任务")
+        return
+    api_key = resolve_property_api_key()
+    roots: List[Path] = []
+    for candidate in (root, PROJECT_ROOT / "output", SCRIPT_DIR / "output"):
+        if candidate not in roots:
+            roots.append(candidate)
+
+    for task in tasks:
+        out_dir = root / formula_dirname(task.formula)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        source = ""
+        summary: Dict = {}
+        structure_path: Optional[Path] = None
+
+        raw_structure = task.structure or task.base_structure
+        if raw_structure:
+            path = Path(raw_structure).expanduser()
+            if not path.is_absolute():
+                path = PROJECT_ROOT / path
+            path = path.resolve()
+            if path.is_file():
+                structure_path = path
+                source = "explicit"
+                sibling = path.parent / "summary.json"
+                if sibling.is_file():
+                    summary = read_json(sibling)
+            else:
+                task.status = "failed"
+                task.error = f"结构不存在: {path}"
+                task.output_dir = out_dir
+                logger.log(f"[property-only] {task.formula}: {task.error}")
+                continue
+        else:
+            local = find_local_structure(task.formula, roots)
+            if local is not None:
+                structure_path = Path(local["structure"])
+                summary = dict(local.get("summary") or {})
+                source = "local"
+            elif api_key and not args.no_mp:
+                try:
+                    mp = mp_lookup_structure(task.formula, api_key, out_dir)
+                except Exception as exc:
+                    logger.log(
+                        f"[property-only] {task.formula}: MP 查询失败 "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    mp = None
+                if mp is not None:
+                    structure_path = Path(mp["structure"])
+                    source = "mp"
+                    summary = dict(mp.get("summary") or {})
+                    summary["mp_id"] = mp.get("mp_id")
+                    summary["mlip"] = "mp"
+                    try:
+                        structure = parse_property_structure(structure_path)
+                        natoms = len(structure)
+                        per_atom = float(mp["energy_per_atom"])
+                        summary["best_energy_per_atom_ev"] = per_atom
+                        summary["best_energy_ev"] = per_atom * natoms
+                        summary["num_atoms"] = natoms
+                    except Exception:
+                        pass
+
+        if structure_path is None:
+            task.status = "failed"
+            task.error = "找不到结构（CIF / 本地生成 / MP 均无）"
+            task.output_dir = out_dir
+            logger.log(f"[property-only] {task.formula}: {task.error}")
+            continue
+
+        dest = out_dir / "best_structure.cif"
+        if structure_path.resolve() != dest.resolve():
+            shutil.copy2(structure_path, dest)
+        target_formula = summary.get("target_formula") or task.formula
+        summary.update(
+            {
+                "target_formula": target_formula,
+                "property_only": True,
+                "explicit_structure": source == "explicit",
+                "structure_source": source,
+                "best_structure_file": str(dest),
+            }
+        )
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        task.output_dir = out_dir
+        task.status = "property_ready"
+        logger.log(
+            f"[property-only] {task.formula} <- {source}: {structure_path}"
+        )
+
+
 def main() -> int:
     raw_args = sys.argv[1:]
 
@@ -2202,6 +2958,7 @@ def main() -> int:
 
     default_csv = resolve_csv_path(str(parser.get_default("csv")))
     args = parser.parse_args()
+    apply_property_config(args, parser, PROFILE_PROPERTIES)
     try:
         if args.model and str(args.model).lower() != "default":
             validate_model_choice(args.model)
@@ -2252,13 +3009,16 @@ def main() -> int:
         if task.status == "skipped" and task.error.startswith("重复化学式"):
             task.output_dir = task_output_dir(task)
             continue
-        parent, stages, error = plan_task(
-            task,
-            known_targets,
-            args.max_supercell_atoms,
-            args.min_formula_units,
-            args.allow_stoichiometry_approximation,
-        )
+        try:
+            parent, stages, error = plan_task(
+                task,
+                known_targets,
+                args.max_supercell_atoms,
+                args.min_formula_units,
+                args.allow_stoichiometry_approximation,
+            )
+        except (OSError, ValueError) as exc:
+            parent, stages, error = None, [], str(exc)
         task.parent = parent
         task.stages = stages
         task.output_dir = task_output_dir(task)
@@ -2325,7 +3085,12 @@ def main() -> int:
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     write_progress(progress_path, tasks)
 
-    for position, task in enumerate(tasks, start=1):
+    if args.properties_only:
+        logger.log("[properties-only] 跳过结构生成，只计算所选性质")
+        run_property_only_tasks(OUTPUT_ROOT, tasks, args, logger)
+        write_progress(progress_path, tasks)
+    generation_tasks = [] if args.properties_only else list(enumerate(tasks, start=1))
+    for position, task in generation_tasks:
         if task.status in {"done_resumed", "skipped_resumed"}:
             logger.log(
                 f"[{position:03d}/{len(tasks)}] {task.task_id} "
@@ -2370,33 +3135,6 @@ def main() -> int:
     logger.log(f"log:      {log_path}")
     logger.log("=" * 78)
 
-    # 每次运行结束都自动输出逐目标汇总：候选是否满额、筛选/弛豫进度、
-    # 收敛情况与最优能量。同时写进运行日志和独立文件，不需要再单独跑。
-    try:
-        import summarize_results
-
-        summary_lines: List[str] = []
-        summarize_results.summarize_root(
-            OUTPUT_ROOT,
-            args.n_candidates,
-            args.n_relax,
-            summary_lines,
-            include_stages=True,
-        )
-        logger.log("")
-        for line in summary_lines:
-            logger.log(line)
-
-        text = "\n".join(summary_lines) + "\n"
-        summary_path = OUTPUT_ROOT / "summary.log"
-        summary_path.write_text(text, encoding="utf-8")
-        latest_path = OUTPUT_ROOT / "print-out-summary.log"
-        latest_path.write_text(text, encoding="utf-8")
-        logger.log(f"summary:  {summary_path}")
-        logger.log(f"print-out summary: {latest_path}")
-    except Exception as exc:  # 汇总失败不影响主流程
-        logger.log(f"[summary] 生成汇总失败: {exc}")
-
     if not args.no_collect_bases:
         try:
             tag = default_basestru_tag(OUTPUT_ROOT)
@@ -2408,8 +3146,22 @@ def main() -> int:
         except Exception as exc:  # 收集失败不影响主流程
             logger.log(f"[basestru] 收集失败: {exc}")
 
+    property_stats = {"total": 0, "done": 0, "failed": 0, "skipped": 0}
+    try:
+        property_stats = run_property_tasks(OUTPUT_ROOT, tasks, args, logger)
+        if property_stats["total"]:
+            logger.log(
+                "[property-summary] "
+                f"total={property_stats['total']} done={property_stats['done']} "
+                f"failed={property_stats['failed']} resumed={property_stats['skipped']}"
+            )
+    except Exception as exc:
+        property_stats["failed"] = max(1, property_stats["failed"])
+        logger.log(f"[property] 调度失败: {type(exc).__name__}: {exc}")
+        logger.log(traceback.format_exc())
+
     logger.close()
-    return 0 if failed == 0 else 1
+    return 0 if failed == 0 and property_stats["failed"] == 0 else 1
 
 
 if __name__ == "__main__":

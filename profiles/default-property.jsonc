@@ -1,0 +1,33 @@
+{"output_root": "output/test-property",
+"tasks": [
+  {
+    "formula": "Li3PS4",
+    "structure": "main/basestru/Li3PS4.cif"
+  }
+],                                 // 内联任务：[{formula, base}]；提供且未给 --csv 时替代 input
+  "properties_only": true,                      // false = 先生成结构再算性质；true = 只对已有结构算性质
+  "properties": {
+    "targets": {
+      "thermodynamic_stability": true,          // 形成能 + MP 凸包相稳定性
+      "mechanical_properties": true,            // 弹性常数 C_ij / B / G / E / ν
+      "ionic_conductivity": true,               // MSD / 自扩散系数 / 离子电导率
+      "electrochemical_window": true,           // 电化学稳定窗口 (V vs Li/Li+)
+      "gas_stability": ["O2", "CO2", "H2O"]     // O2/CO2/H2O 气氛热力学稳定性
+    },
+    "conditions": {
+      "gas_temperature": 300.0,                 // 气氛稳定性温度 (K)
+      "gas_energy_source": "auto",              // auto / generated / mp / chgnet
+      "thermo_energy_source": "auto",           // auto / generated / mp / chgnet
+      "elastic_mlip": "chgnet",                 // 弹性计算用的 MLIP
+      "elastic_strain": 0.005,                  // 弹性常数有限差分应变
+      "msd_mlip": "chgnet",                     // MSD/MD 用的 MLIP
+      "msd_temperature": 600.0,                 // MD 温度 (K)
+      "msd_steps": 2000,                        // 生产采样步数（测试用小值；正式可改 10000）
+      "msd_equil_steps": 200,                   // 平衡步数（测试用小值；正式可改 1000）
+      "msd_sample_interval": 10,                // 每隔多少步记录一次
+      "msd_ensemble": "nvt",                    // nvt / npt / nve
+      "msd_species": ["Li"],                    // MSD 跟踪元素
+      "plots": true                             // 同时导出 elastic / msd 图表
+    }
+  }
+}

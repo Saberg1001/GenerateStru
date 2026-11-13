@@ -19,14 +19,20 @@ DEFAULT_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python"
 MACE_PYTHON = PROJECT_ROOT / ".venv-mace" / "bin" / "python"
 GRACE_PYTHON = PROJECT_ROOT / ".venv-grace" / "bin" / "python"
 
+try:
+    from potentials import MLIP_CHOICES
+except ImportError:  # imported as main.mlip_env
+    try:
+        from main.potentials import MLIP_CHOICES
+    except ImportError:
+        MLIP_CHOICES = (
+            "mattersim", "mace", "chgnet", "sevenn", "grace", "orb", "none"
+        )
+
 MLIP_PYTHON = {
-    "mattersim": DEFAULT_PYTHON,
-    "chgnet": DEFAULT_PYTHON,
-    "sevenn": DEFAULT_PYTHON,
-    "grace": GRACE_PYTHON,
-    "mace": MACE_PYTHON,
-    "orb": DEFAULT_PYTHON,
+    name: DEFAULT_PYTHON for name in MLIP_CHOICES if name != "none"
 }
+MLIP_PYTHON.update({"mace": MACE_PYTHON, "grace": GRACE_PYTHON})
 
 
 def resolve_mlip_python(mlip, default=None):

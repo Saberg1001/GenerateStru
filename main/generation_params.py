@@ -171,9 +171,7 @@ class GenerationParams(BaseModel):
         description="输出目录；调用方可以覆盖为任务目录",
     )
 
-    mlip: Literal[
-        "mattersim", "mace", "chgnet", "sevenn", "grace", "orb", "none"
-    ] = Field(
+    mlip: str = Field(
         "mattersim",
         description=(
             "MLIP 后端：mattersim / mace / chgnet / sevenn / grace / orb；"
@@ -252,6 +250,20 @@ class GenerationParams(BaseModel):
             Composition(value)
         except Exception as exc:
             raise ValueError(f"无效化学式: {value}") from exc
+        return value
+
+    @field_validator("mlip")
+    @classmethod
+    def _validate_mlip(cls, value: str) -> str:
+        try:
+            from potentials import MLIP_CHOICES
+        except ImportError:  # imported as main.generation_params
+            from main.potentials import MLIP_CHOICES
+
+        if value not in MLIP_CHOICES:
+            raise ValueError(
+                f"不支持的 MLIP 后端: {value}; 可选 {list(MLIP_CHOICES)}"
+            )
         return value
 
     @field_validator("host_element", "dopant_element", "compensating_element")
@@ -397,6 +409,7 @@ def add_engine_arguments(
     parser: argparse.ArgumentParser,
     defaults: Optional[Dict[str, Any]] = None,
     fields: Optional[Sequence[str]] = None,
+    help_overrides: Optional[Dict[str, str]] = None,
 ) -> None:
     """把 GenerationParams 的字段添加到 argparse 解析器。
 
@@ -405,13 +418,14 @@ def add_engine_arguments(
     复用同一套参数定义。字段名、类型、帮助、选项和必填标记仍来自该参数类。
     """
     defaults = defaults or {}
+    help_overrides = help_overrides or {}
     names = list(GenerationParams.model_fields) if fields is None else list(fields)
     for name in names:
         field = GenerationParams.model_fields[name]
         flag = GenerationParams._cli_flag(name)
         kwargs: Dict[str, Any] = {
             "dest": _CLI_DESTS.get(name, name),
-            "help": field.description or name,
+            "help": help_overrides.get(name, field.description or name),
         }
         if field.is_required():
             kwargs["required"] = True
@@ -421,15 +435,25 @@ def add_engine_arguments(
             kwargs["default"] = defaults.get(name, field.default)
 
         if name == "model":
+            try:
+                from potentials import model_help_text
+            except ImportError:  # imported as main.generation_params
+                from main.potentials import model_help_text
+
             kwargs["type"] = parse_model_choice
-            kwargs["help"] = (
-                "模型简称（需与 --mlip 匹配）："
-                "mattersim: default/mattersim-1m/mattersim-5m；"
-                "mace: mace-mpa-0；"
-                "chgnet: chgnet-0.3.0/chgnet-0.2.0；"
-                "sevenn: sevennet-0；grace: grace-default；orb: orb-v3；"
-                "也可传存在的权重文件"
-            )
+            kwargs["help"] = help_overrides.get(name, model_help_text())
+            parser.add_argument(flag, **kwargs)
+            continue
+
+        if name == "mlip":
+            try:
+                from potentials import MLIP_CHOICES
+            except ImportError:  # imported as main.generation_params
+                from main.potentials import MLIP_CHOICES
+
+            kwargs["choices"] = list(MLIP_CHOICES)
+            kwargs["type"] = str
+            kwargs["help"] = help_overrides.get(name, field.description or name)
             parser.add_argument(flag, **kwargs)
             continue
 

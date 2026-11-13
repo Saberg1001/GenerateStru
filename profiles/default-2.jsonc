@@ -1,0 +1,48 @@
+{
+  "tasks": [
+    {"formula": "Li5.7PS4.7Cl1.3", "base": "Li6PS5Cl"}
+  ],                                 // 内联任务：[{formula, base}]；提供且未给 --csv 时替代 input
+  "output_root": "output/test-property",          // 输出根目录
+  "log": null,                                   // 实时日志路径；null = <output_root>/run.log
+  "properties_only": false,                      // false = 先生成结构再算性质；true = 只对已有结构算性质
+  "defaults": {
+    "n_candidates": 10,                         // 生成并做单点能筛选的候选数上限（测试用小值）
+    "n_relax": 1,                               // 单点能筛选后实际做弛豫的候选数
+    "fmax": 0.05,                                // 弛豫收敛力阈值，eV/Å
+    "relax_steps": 100,                         // 弛豫最大步数
+    "relax_cell": true,                          // 弛豫时是否优化晶胞
+    "mlip": "mattersim",                         // mattersim / mace / chgnet / sevenn / grace / orb；none = 只生成结构
+    // model 可选简称（不写 = 后端默认；也可填已存在的权重文件路径）：
+    // default / mattersim-1m / mattersim-5m / mace-mpa-0 / chgnet-0.3.0 /
+    // chgnet-0.2.0 / sevennet-0 / grace-default / orb-v3
+    "model": "default",
+    "device": "auto",                            // auto = 优先 cuda，其次 cpu；cuda / cpu
+    "substitution_sampler": "random",            // greedy = 尽量分散；random = 均匀随机
+    "max_supercell_atoms": 2000,                 // 超胞原子数预算
+    "allow_stoichiometry_approximation": true   // true = 结构生成允许有理逼近
+  },
+  "properties": {
+    "targets": {
+      "thermodynamic_stability": true,          // 形成能 + MP 凸包相稳定性
+      "mechanical_properties": true,            // 弹性常数 C_ij / B / G / E / ν
+      "ionic_conductivity": true,               // MSD / 自扩散系数 / 离子电导率
+      "electrochemical_window": true,           // 电化学稳定窗口 (V vs Li/Li+)
+      "gas_stability": ["O2", "CO2", "H2O"]     // O2/CO2/H2O 气氛热力学稳定性
+    },
+    "conditions": {
+      "gas_temperature": 300.0,                 // 气氛稳定性温度 (K)
+      "gas_energy_source": "auto",              // auto / generated / mp / chgnet
+      "thermo_energy_source": "auto",           // auto / generated / mp / chgnet
+      "elastic_mlip": "chgnet",                 // 弹性计算用的 MLIP
+      "elastic_strain": 0.005,                  // 弹性常数有限差分应变
+      "msd_mlip": "chgnet",                     // MSD/MD 用的 MLIP
+      "msd_temperature": 600.0,                 // MD 温度 (K)
+      "msd_steps": 2000,                        // 生产采样步数（测试用小值；正式可改 10000）
+      "msd_equil_steps": 200,                   // 平衡步数（测试用小值；正式可改 1000）
+      "msd_sample_interval": 10,                // 每隔多少步记录一次
+      "msd_ensemble": "nvt",                    // nvt / npt / nve
+      "msd_species": ["Li"],                    // MSD 跟踪元素
+      "plots": true                             // 同时导出 elastic / msd 图表
+    }
+  }
+}

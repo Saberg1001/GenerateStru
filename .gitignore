@@ -6,6 +6,8 @@ PPT/
 __pycache__/
 *.pyc
 .kilo/
-test/
+tests/
 .env
 output/
+.claude
+main/__pycache__/
