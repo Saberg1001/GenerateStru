@@ -27,6 +27,17 @@ except ImportError:  # imported as main.generate_stru
     from main.mlip_env import ensure_mlip_env
 
 try:
+    from oxidation_states import (
+        find_neutral_valence_model,
+        oxidation_candidates,
+    )
+except ImportError:  # imported as main.generate_stru
+    from main.oxidation_states import (
+        find_neutral_valence_model,
+        oxidation_candidates,
+    )
+
+try:
     from potentials import (
         PotentialUnavailable as MattersimUnavailable,
         create_potential,
@@ -363,6 +374,23 @@ def formula_dict(formula):
     }
 
 
+def validate_target_charge_neutrality(target_formula):
+    """Reject targets that no supported oxidation-state model can neutralize."""
+    target = formula_dict(target_formula)
+    unknown = sorted(
+        element for element in target if not oxidation_candidates(element)
+    )
+    if unknown:
+        raise ValueError(
+            f"目标化学式含不支持的元素 {', '.join(unknown)}: {target_formula}"
+        )
+    if find_neutral_valence_model(target) is None:
+        raise ValueError(
+            f"目标化学式电荷不守恒: {target_formula}；"
+            "在支持的氧化态组合下总电荷无法配平为 0"
+        )
+
+
 def infer_substitution_elements(
     base_formula,
     target_formula,
@@ -370,11 +398,10 @@ def infer_substitution_elements(
     host=None,
     dopant=None,
 ):
-    """从 base 与 target 的组成推断 host/dopant 元素。
+    """Infer host/dopant elements from base and target compositions.
 
-    补偿元素会从 host/dopant 候选中排除，因为它可能增加也可能减少
-    （例如脱 Li 或补 Li）。显式传入的 ``host`` / ``dopant`` 优先；
-    仅在组成变化唯一时推断缺失值。
+    Prefer non-compensating elements, then fall back to a compensating-element
+    site such as Li. Explicit host/dopant values take precedence.
     """
     base = formula_dict(base_formula)
     target = formula_dict(target_formula)
@@ -397,16 +424,24 @@ def infer_substitution_elements(
         element for element in elements if delta[element] > tolerance
     ]
 
-    if compensating_element in decreased:
-        decreased.remove(compensating_element)
-    elif compensating_element in increased:
-        increased.remove(compensating_element)
+    # Treat compensation as a substitution site only when no other element
+    # provides a unique host/dopant interpretation.
+    host_candidates = [
+        element for element in decreased if element != compensating_element
+    ]
+    dopant_candidates = [
+        element for element in increased if element != compensating_element
+    ]
+    if not host_candidates:
+        host_candidates = decreased
+    if not dopant_candidates:
+        dopant_candidates = increased
 
     inferred_host = host or (
-        decreased[0] if len(decreased) == 1 else None
+        host_candidates[0] if len(host_candidates) == 1 else None
     )
     inferred_dopant = dopant or (
-        increased[0] if len(increased) == 1 else None
+        dopant_candidates[0] if len(dopant_candidates) == 1 else None
     )
 
     if inferred_host is None:
@@ -419,13 +454,11 @@ def infer_substitution_elements(
             "无法自动推断 --dopant：base→target 中增加的元素为 "
             f"{increased or '无'}；请显式指定 --dopant"
         )
-    if len(
-        {inferred_host, inferred_dopant, compensating_element}
-    ) != 3:
+    if inferred_host == inferred_dopant:
         raise ValueError(
-            "host / dopant / compensating-element 必须互不相同，推断得到 "
-            f"{inferred_host} / {inferred_dopant} / "
-            f"{compensating_element}"
+            "host 与 dopant 必须不同，推断得到 "
+            f"{inferred_host} / {inferred_dopant}；"
+            f"compensating-element={compensating_element} 可与其中之一相同"
         )
     return inferred_host, inferred_dopant
 
@@ -949,7 +982,10 @@ def calculate_doping_numbers(
     # dopant 漏掉，故比较 host+dopant 的总量。
     base_pool = base.get(host, 0.0) + base.get(dopant, 0.0)
     target_pool = target.get(host, 0.0) + target.get(dopant, 0.0)
-    if abs(target_pool - base_pool) > 1e-6:
+    if (
+        compensating_element not in {host, dopant}
+        and abs(target_pool - base_pool) > 1e-6
+    ):
         raise ValueError(
             f"目标化学式中 {host}+{dopant} != 基础结构中的 "
             f"{host}+{dopant}: {target_pool} vs {base_pool}"
@@ -974,12 +1010,29 @@ def calculate_doping_numbers(
     # 否则 dopant 与 host 同为基体元素时 dopant_count 会被高估。
     dopant_added_per_fu = dopant_per_fu - base.get(dopant, 0.0)
     host_target_per_fu = target.get(host, 0.0)
+    host_removed_per_fu = base_host - host_target_per_fu
 
+    # When Li participates in substitution, its net formula delta also contains
+    # charge compensation. Determine the 1:1 exchange from the non-Li side.
+    substitution_per_fu = host_removed_per_fu
+    if host == compensating_element:
+        substitution_per_fu = dopant_added_per_fu
+
+    dopant_exchange_per_fu = (
+        substitution_per_fu
+        if dopant == compensating_element
+        else dopant_added_per_fu
+    )
+    host_exchange_per_fu = (
+        substitution_per_fu
+        if host == compensating_element
+        else host_removed_per_fu
+    )
     dopant_count = round_count(
-        dopant_added_per_fu * nfu, strict=not allow_approximation
+        dopant_exchange_per_fu * nfu, strict=not allow_approximation
     )
     host_remove_count = round_count(
-        (base_host - host_target_per_fu) * nfu,
+        host_exchange_per_fu * nfu,
         strict=not allow_approximation,
     )
 
@@ -995,8 +1048,16 @@ def calculate_doping_numbers(
     base_comp = base.get(compensating_element, 0.0)
     target_comp = target.get(compensating_element, 0.0)
 
+    # Composition change = substitution + compensation. If Li is also the
+    # host/dopant, remove the substitution contribution from the net Li delta.
+    extra_comp_per_fu = target_comp - base_comp
+    if host == compensating_element:
+        extra_comp_per_fu += substitution_per_fu
+    if dopant == compensating_element:
+        extra_comp_per_fu -= substitution_per_fu
+
     extra_comp_count = round_count(
-        (target_comp - base_comp) * nfu,
+        extra_comp_per_fu * nfu,
         strict=not allow_approximation,
     )
 
@@ -1025,7 +1086,7 @@ def calculate_doping_numbers(
     # 取代比例偏差：整数化对「有几个位点可替换」的依赖性更强，
     # 因此和原子分数偏差一起作为近似是否可接受的判据。
     # 取代比例用「新增的 dopant / host 位点数」，与 dopant_count 一致
-    requested_ratio = dopant_added_per_fu / base_host
+    requested_ratio = substitution_per_fu / base_host
     actual_ratio = dopant_count / (base_host * nfu)
     doping_ratio = {
         "requested": requested_ratio,
@@ -1387,23 +1448,27 @@ def remove_sites_by_index(structure, indices):
     return structure
 
 
-def choose_removal_sites(structure, element, n_removals, seed=1234):
+def choose_removal_sites(
+    structure, element, n_removals, seed=1234, excluded_indices=None
+):
     """
     选择要移除的 element 原子（贪心让被移除的位点尽量分散）。
 
     与 choose_substitution_sites 的策略一致，只是方向相反。
+    excluded_indices protects substitution sites when Li is host/dopant.
     """
     if n_removals <= 0:
         return []
 
+    excluded = set(excluded_indices or [])
     indices = [
         i for i, site in enumerate(structure.sites)
-        if str(site.specie) == element
+        if str(site.specie) == element and i not in excluded
     ]
     if len(indices) < n_removals:
         raise ValueError(
             f"{element} 原子数不足，无法移除 {n_removals} 个："
-            f"只有 {len(indices)} 个"
+            f"排除取代位点后只有 {len(indices)} 个"
         )
 
     rng = random.Random(seed)
@@ -1882,6 +1947,7 @@ def generate_candidates(
                             element=args.compensating_element,
                             n_removals=-n_extra,
                             seed=seed,
+                            excluded_indices=substitution_indices,
                         )
             except Exception as exc:
                 # 单个构型失败不应中断整个搜索
@@ -2126,6 +2192,8 @@ def main(argv=None, *, switch_env=False):
     if args.n_candidates <= 0:
         raise ValueError("--n-candidates 必须为正整数")
 
+    validate_target_charge_neutrality(args.target_formula)
+
     if not args.base_formula and not args.base_structure:
         parser.error(
             "请提供 base 材料：--base-formula（化学式）"
@@ -2185,12 +2253,11 @@ def main(argv=None, *, switch_env=False):
             f"compensating={args.compensating_element}"
         )
 
-    if len(
-        {args.host, args.dopant, args.compensating_element}
-    ) != 3:
+    if args.host == args.dopant:
         raise ValueError(
-            "host / dopant / compensating-element 必须互不相同，收到 "
-            f"{args.host} / {args.dopant} / {args.compensating_element}"
+            "host 与 dopant 必须不同，收到 "
+            f"{args.host} / {args.dopant}；"
+            f"compensating-element={args.compensating_element} 可与其中之一相同"
         )
 
     run_config.update(

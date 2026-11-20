@@ -15,19 +15,15 @@
       "gas_stability": ["O2", "CO2", "H2O"]     // O2/CO2/H2O 气氛热力学稳定性
     },
     "conditions": {
+      "property_mlip": "chgnet",                // 所有性质共用的 MLIP（弛豫 + 能量/力）
       "gas_temperature": 300.0,                 // 气氛稳定性温度 (K)
-      "gas_energy_source": "auto",              // auto / generated / mp / chgnet
-      "thermo_energy_source": "auto",           // auto / generated / mp / chgnet
-      "elastic_mlip": "chgnet",                 // 弹性计算用的 MLIP
       "elastic_strain": 0.005,                  // 弹性常数有限差分应变
-      "msd_mlip": "chgnet",                     // MSD/MD 用的 MLIP
       "msd_temperature": 600.0,                 // MD 温度 (K)
-      "msd_steps": 2000,                        // 生产采样步数（测试用小值；正式可改 10000）
-      "msd_equil_steps": 200,                   // 平衡步数（测试用小值；正式可改 1000）
+      "msd_steps": 50000,                       // 生产采样步数（50 ps；<10 ps 结果不可靠）
+      "msd_equil_steps": 2000,                  // 平衡步数（2 ps）
       "msd_sample_interval": 10,                // 每隔多少步记录一次
       "msd_ensemble": "nvt",                    // nvt / npt / nve
-      "msd_species": ["Li"],                    // MSD 跟踪元素
-      "plots": true                             // 同时导出 elastic / msd 图表
+      "msd_species": ["Li"]                     // MSD 跟踪元素
     }
   }
 }

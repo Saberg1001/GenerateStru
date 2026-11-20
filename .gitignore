@@ -11,3 +11,4 @@ tests/
 output/
 .claude
 main/__pycache__/
+PPT/

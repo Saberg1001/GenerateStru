@@ -15,22 +15,8 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 PROPERTY_GASES = ("O2", "CO2", "H2O")
-RESULT_FILENAMES = {
-    "gas_stability": "gas_stability.json",
-    "thermo_stability": "thermo_stability.json",
-    "ec_window": "ec_window.json",
-    "elastic": "elastic.json",
-    "msd": "msd.json",
-}
-SUMMARY_ENERGY_KEYS = (
-    "best_energy_ev",
-    "best_energy_per_atom_ev",
-    "mlip",
-    "model",
-    "model_choice",
-    "structure_source",
-    "mp_id",
-)
+PROPERTY_NAMES = ("gas_stability", "ec_window", "thermo_stability", "elastic", "msd")
+RESULT_FILENAMES = {name: f"{name}.json" for name in PROPERTY_NAMES}
 
 
 def utc_now() -> str:
@@ -46,37 +32,27 @@ def read_json(path: Path) -> Dict:
         return {}
 
 
-def write_json_atomic(path: Path, payload: Dict) -> None:
+def write_json_atomic(path: Path, payload) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(temporary, path)
 
 
 def _hash_payload(payload: Dict) -> str:
-    encoded = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def structure_fingerprint(structure: Path) -> str:
-    structure = Path(structure)
     digest = hashlib.sha256()
     try:
-        with structure.open("rb") as handle:
+        with Path(structure).open("rb") as handle:
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
     except OSError:
         return ""
-    summary = read_json(structure.parent / "summary.json")
-    energy = {key: summary.get(key) for key in SUMMARY_ENERGY_KEYS}
-    digest.update(
-        json.dumps(energy, sort_keys=True, default=str).encode("utf-8")
-    )
     return digest.hexdigest()
 
 
@@ -88,19 +64,13 @@ class PropertyJob:
     output_dir: Path
     arguments: List[str] = field(default_factory=list)
     requested_gases: List[str] = field(default_factory=list)
-    run_gases: Optional[List[str]] = None
-    explicit_structure: bool = False
     structure_fingerprint: str = ""
     config_fingerprint: str = ""
-    previous_status: Dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.structure = Path(self.structure).expanduser().resolve()
         self.output_dir = Path(self.output_dir).expanduser().resolve()
         self.requested_gases = list(self.requested_gases)
-        self.run_gases = list(
-            self.requested_gases if self.run_gases is None else self.run_gases
-        )
         if not self.structure_fingerprint:
             self.structure_fingerprint = structure_fingerprint(self.structure)
         if not self.config_fingerprint:
@@ -124,14 +94,6 @@ class PropertyJob:
     def log_path(self) -> Path:
         return self.output_dir / "run.log"
 
-    def target(self) -> Dict:
-        return {
-            "dir": self.output_dir,
-            "formula": self.formula,
-            "cif": self.structure,
-            "summary": read_json(self.structure.parent / "summary.json"),
-        }
-
     def to_dict(self) -> Dict:
         return {
             "formula": self.formula,
@@ -140,11 +102,8 @@ class PropertyJob:
             "output_dir": str(self.output_dir),
             "arguments": self.arguments,
             "requested_gases": self.requested_gases,
-            "run_gases": self.run_gases,
-            "explicit_structure": self.explicit_structure,
             "structure_fingerprint": self.structure_fingerprint,
             "config_fingerprint": self.config_fingerprint,
-            "previous_status": self.previous_status,
         }
 
     @classmethod
@@ -156,29 +115,9 @@ class PropertyJob:
             output_dir=Path(payload["output_dir"]),
             arguments=[str(item) for item in payload.get("arguments") or []],
             requested_gases=[str(item) for item in payload.get("requested_gases") or []],
-            run_gases=[str(item) for item in payload.get("run_gases") or []],
-            explicit_structure=bool(payload.get("explicit_structure", False)),
             structure_fingerprint=str(payload.get("structure_fingerprint") or ""),
             config_fingerprint=str(payload.get("config_fingerprint") or ""),
-            previous_status=dict(payload.get("previous_status") or {}),
         )
-
-
-def base_status(job: PropertyJob, status: str) -> Dict:
-    return {
-        "formula": job.formula,
-        "property": job.property,
-        "status": status,
-        "structure": str(job.structure),
-        "structure_fingerprint": job.structure_fingerprint,
-        "config_fingerprint": job.config_fingerprint,
-        "requested_gases": job.requested_gases,
-        "result_file": str(job.result_path),
-        "run_log": str(job.log_path),
-        "return_code": None,
-        "error": "",
-        "gases": {},
-    }
 
 
 def write_job_status(
@@ -189,29 +128,28 @@ def write_job_status(
     return_code: Optional[int] = None,
     gases: Optional[Dict] = None,
     config: Optional[Dict] = None,
-    started_at: Optional[str] = None,
 ) -> Dict:
     previous = read_json(job.status_path)
-    payload = base_status(job, status)
-    if (
-        status not in {"pending", "running"}
-        and previous.get("started_at")
-        and not started_at
-    ):
-        started_at = previous["started_at"]
-    payload.update(
-        {
-            "started_at": started_at or (
-                previous.get("started_at")
-                if status not in {"pending", "running"}
-                else None
-            ) or utc_now(),
-            "finished_at": utc_now() if status in {"done", "failed"} else None,
-            "return_code": return_code,
-            "error": error,
-            "gases": gases or {},
-        }
-    )
+    if status in {"pending", "running"}:
+        started_at = utc_now()
+    else:
+        started_at = previous.get("started_at") or utc_now()
+    payload = {
+        "formula": job.formula,
+        "property": job.property,
+        "status": status,
+        "structure": str(job.structure),
+        "structure_fingerprint": job.structure_fingerprint,
+        "config_fingerprint": job.config_fingerprint,
+        "requested_gases": job.requested_gases,
+        "result_file": str(job.result_path),
+        "run_log": str(job.log_path),
+        "return_code": return_code,
+        "error": error,
+        "gases": gases or {},
+        "started_at": started_at,
+        "finished_at": utc_now() if status in {"done", "failed"} else None,
+    }
     if config is not None:
         payload["config"] = config
     elif previous.get("config"):
@@ -220,8 +158,16 @@ def write_job_status(
     return payload
 
 
-def _valid_number(value) -> bool:
+def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def load_result(property_name: str, output_dir: Path) -> Dict:
+    """Return the ``result`` object of a successful property JSON, else {}."""
+    payload = read_json(Path(output_dir) / RESULT_FILENAMES[property_name])
+    if payload.get("status") != "ok" or not isinstance(payload.get("result"), dict):
+        return {}
+    return payload["result"]
 
 
 def validate_result(
@@ -229,53 +175,41 @@ def validate_result(
     output_dir: Path,
     requested_gases: Optional[Sequence[str]] = None,
 ) -> Tuple[bool, str, Dict]:
-    filename = RESULT_FILENAMES[property_name]
-    path = Path(output_dir) / filename
+    path = Path(output_dir) / RESULT_FILENAMES[property_name]
     payload = read_json(path)
-    if not payload:
+    if payload.get("status") == "error":
+        return False, str(payload.get("error") or "property failed"), {}
+    result = load_result(property_name, output_dir)
+    if not result:
         return False, f"missing or invalid result JSON: {path}", {}
-    if payload.get("error"):
-        return False, str(payload["error"]), {}
 
     if property_name == "gas_stability":
-        gas_results = payload.get("gases")
-        if not isinstance(gas_results, dict):
-            return False, "gas_stability.json has no gases object", {}
-        states: Dict[str, Dict] = {}
-        errors = []
+        gases = result.get("gases") or {}
+        states, errors = {}, []
         for gas in requested_gases or PROPERTY_GASES:
-            data = gas_results.get(gas)
+            data = gases.get(gas)
+            error = ""
             if not isinstance(data, dict):
-                states[gas] = {"status": "failed", "error": "missing gas result"}
-                errors.append(f"{gas}: missing result")
-                continue
-            error = str(data.get("error") or "")
-            energy_key = (
-                "e_above_hull_eV_per_atom"
-                if gas == "O2"
-                else "reaction_energy_eV_per_atom"
-            )
-            if error or "stable" not in data or not _valid_number(data.get(energy_key)):
-                if not error:
-                    error = f"incomplete {gas} result"
-                states[gas] = {"status": "failed", "error": error}
+                error = "missing result"
+            elif data.get("error"):
+                error = str(data["error"])
+            elif "stable" not in data or not _number(data.get("reaction_energy_eV_per_atom")):
+                error = "incomplete result"
+            states[gas] = {"status": "failed" if error else "done", "error": error}
+            if error:
                 errors.append(f"{gas}: {error}")
-            else:
-                states[gas] = {"status": "done", "error": ""}
         return not errors, "; ".join(errors), {"gases": states}
 
     required = {
         "thermo_stability": ("formation_energy_eV_per_atom",),
         "elastic": ("elastic_constants_GPa", "youngs_modulus_GPa"),
-        "msd": ("species", "dat_file"),
-        "ec_window": ("dft_0k",),
+        "msd": ("species",),
+        "ec_window": ("window",),
     }[property_name]
-    missing = [key for key in required if key not in payload or payload[key] is None]
+    missing = [key for key in required if result.get(key) is None]
     if missing:
         return False, f"incomplete result fields: {', '.join(missing)}", {}
-    if property_name == "thermo_stability" and not _valid_number(
-        payload.get("formation_energy_eV_per_atom")
-    ):
+    if property_name == "thermo_stability" and not _number(result["formation_energy_eV_per_atom"]):
         return False, "invalid formation energy", {}
     return True, "", {}
 
@@ -284,23 +218,19 @@ def job_is_done(job: PropertyJob) -> bool:
     if not job.structure_fingerprint:
         return False
     status = read_json(job.status_path)
-    if status.get("status") != "done":
+    if (
+        status.get("status") != "done"
+        or status.get("structure_fingerprint") != job.structure_fingerprint
+        or status.get("config_fingerprint") != job.config_fingerprint
+    ):
         return False
-    if status.get("structure_fingerprint") != job.structure_fingerprint:
-        return False
-    if status.get("config_fingerprint") != job.config_fingerprint:
-        return False
-    valid, _error, _details = validate_result(
-        job.property, job.output_dir, job.requested_gases
-    )
-    return valid
+    return validate_result(job.property, job.output_dir, job.requested_gases)[0]
 
 
 def effective_config(args) -> Dict:
-    hidden = {"api_key"}
     config = {}
     for key, value in sorted(vars(args).items()):
-        if key in hidden:
+        if key == "api_key":
             continue
         if isinstance(value, Path):
             value = str(value)
@@ -338,6 +268,33 @@ def capture_output(log_path: Path) -> Iterator[None]:
             sys.stdout, sys.stderr = saved_streams
 
 
+def _summary_values(property_name: str, result: Dict) -> Dict:
+    if property_name == "gas_stability":
+        row = {}
+        for gas, data in (result.get("gases") or {}).items():
+            row[f"{gas}_stable"] = data.get("stable")
+            row[f"{gas}_reaction_energy_eV_per_atom"] = data.get("reaction_energy_eV_per_atom")
+        return row
+    if property_name == "thermo_stability":
+        return {
+            "formation_energy_eV_per_atom": result.get("formation_energy_eV_per_atom"),
+            "e_above_hull_eV_per_atom": result.get("e_above_hull_eV_per_atom"),
+            "thermo_stable": result.get("stable"),
+        }
+    if property_name == "elastic":
+        return {"young_vrh_GPa": (result.get("youngs_modulus_GPa") or {}).get("vrh")}
+    if property_name == "msd":
+        first = next(iter((result.get("species") or {}).values()), {})
+        return {
+            "msd_D_cm2_s": first.get("diffusion_coefficient_cm2_s"),
+            "msd_conductivity_S_cm": first.get("conductivity_S_cm"),
+        }
+    if property_name == "ec_window":
+        window = result.get("window") or {}
+        return {"ec_v_red": window.get("reduction_V"), "ec_v_ox": window.get("oxidation_V")}
+    return {}
+
+
 def write_property_indexes(property_root: Path) -> Tuple[int, int]:
     property_root = Path(property_root)
     statuses = []
@@ -352,9 +309,8 @@ def write_property_indexes(property_root: Path) -> Tuple[int, int]:
         "structure_fingerprint", "config_fingerprint", "return_code",
         "started_at", "finished_at", "result_file", "run_log", "error",
     ]
-    progress_path = property_root / "property_progress.csv"
     property_root.mkdir(parents=True, exist_ok=True)
-    with progress_path.open("w", encoding="utf-8", newline="") as handle:
+    with (property_root / "property_progress.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=progress_fields)
         writer.writeheader()
         for status in statuses:
@@ -365,55 +321,23 @@ def write_property_indexes(property_root: Path) -> Tuple[int, int]:
         formula = str(status.get("formula", ""))
         row = grouped.setdefault(
             formula,
-            {
-                "formula": formula,
-                "output_dir": str(Path(status["_status_path"]).parent.parent),
-            },
+            {"formula": formula, "output_dir": str(Path(status["_status_path"]).parent.parent)},
         )
-        property_name = status["property"]
-        row[f"{property_name}_status"] = status.get("status", "")
-        if status.get("status") != "done":
-            continue
-        result = read_json(Path(status.get("result_file", "")))
-        if property_name == "gas_stability":
-            for gas, data in (result.get("gases") or {}).items():
-                row[f"{gas}_stable"] = data.get("stable")
-                row[f"{gas}_value"] = data.get(
-                    "e_above_hull_eV_per_atom"
-                    if gas == "O2"
-                    else "reaction_energy_eV_per_atom"
-                )
-        elif property_name == "thermo_stability":
-            row["formation_energy_eV_per_atom"] = result.get(
-                "formation_energy_eV_per_atom"
-            )
-            row["e_above_hull_eV_per_atom"] = result.get(
-                "e_above_hull_eV_per_atom"
-            )
-            row["thermo_stable"] = result.get("stable")
-        elif property_name == "elastic":
-            row["young_vrh_GPa"] = (result.get("youngs_modulus_GPa") or {}).get("vrh")
-        elif property_name == "msd":
-            species = result.get("species") or {}
-            first = next(iter(species.values()), {})
-            row["msd_D_cm2_s"] = first.get("diffusion_coefficient_cm2_s")
-            row["msd_conductivity_S_cm"] = first.get("conductivity_S_cm")
-        elif property_name == "ec_window":
-            voltage = (result.get("dft_0k") or {}).get("voltage_window")
-            row["ec_v_red"] = voltage[0] if voltage else None
-            row["ec_v_ox"] = voltage[1] if voltage else None
+        name = status["property"]
+        row[f"{name}_status"] = status.get("status", "")
+        if status.get("status") == "done":
+            row.update(_summary_values(name, load_result(name, Path(status["_status_path"]).parent)))
 
-    rows = list(grouped.values())
     summary_fields = [
-        "formula", "O2_stable", "O2_value", "CO2_stable", "CO2_value",
-        "H2O_stable", "H2O_value", "formation_energy_eV_per_atom",
-        "e_above_hull_eV_per_atom", "thermo_stable", "young_vrh_GPa",
-        "msd_D_cm2_s", "msd_conductivity_S_cm", "ec_v_red", "ec_v_ox",
-        "gas_stability_status", "thermo_stability_status", "ec_window_status",
-        "elastic_status", "msd_status", "output_dir",
+        "formula",
+        *[f"{gas}_{suffix}" for gas in PROPERTY_GASES for suffix in ("stable", "reaction_energy_eV_per_atom")],
+        "formation_energy_eV_per_atom", "e_above_hull_eV_per_atom", "thermo_stable",
+        "young_vrh_GPa", "msd_D_cm2_s", "msd_conductivity_S_cm", "ec_v_red", "ec_v_ox",
+        *[f"{name}_status" for name in PROPERTY_NAMES],
+        "output_dir",
     ]
-    csv_path = property_root / "property_summary.csv"
-    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+    rows = list(grouped.values())
+    with (property_root / "property_summary.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=summary_fields)
         writer.writeheader()
         for row in rows:

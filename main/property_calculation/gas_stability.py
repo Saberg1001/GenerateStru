@@ -1,53 +1,53 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""材料在 O2 / CO2 / H2O 气氛中的热力学稳定性。
+"""O2 / CO2 / H2O 气氛下的热力学稳定性。
 
-实现说明
---------
-- 固相能量来自 Materials Project 的 GGA(PBE+U) thermo 数据。
-- 目标相能量可由调用方传入；不传则用 CHGNet 单点能。
-- O2 用开放系综 GrandPotentialPhaseDiagram；CO2/H2O 用闭系伪二元 tie-line。
-- 结果为热力学判据，不含动力学与钝化层保护。
+输入一个 CIF：MLIP 弛豫 + 能量 -> 与 MP 竞争相判断与气体的反应。
+- O2：开放体系（μ_O 由温度/分压固定），GrandPotentialPhaseDiagram。
+- CO2/H2O：闭系伪二元 tie-line，取最放热的反应。
+结果为热力学判据，不含动力学与钝化层保护。
+
+每种气体给出配平的反应路径（每 1 个目标化学式）和反应能（多种计量基准）：
+    每原子混合物 eV/atom、kJ/mol；每个气体分子 eV、kJ/mol；
+    每 1 个化学式单元 eV；每个晶胞（CIF 中全部原子）eV。
+
+输出（<output-dir>/）：
+    gas_stability.json                       {"status": "ok", "result": {...}}
+    gas_stability_<formula>_reaction.png     反应路径表
+    gas_stability_<formula>_energy.png       反应能表
+
+用法：
+    python main/property_calculation/gas_stability.py --structure Li3PS4.cif \
+        --gases O2 CO2 H2O --temperature 300 --pressure H2O=0.03
 """
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
+import argparse
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-
 from pymatgen.analysis.interface_reactions import InterfacialReactivity
 from pymatgen.analysis.phase_diagram import (
     GrandPotentialPhaseDiagram,
     GrandPotPDEntry,
     PhaseDiagram,
 )
-from pymatgen.core import Composition, Element, Lattice, Structure
+from pymatgen.core import Composition, Element
 from pymatgen.entries.computed_entries import ComputedEntry
-from mp_api.client import MPRester
 
-EV_PER_KJ_MOL = 1.0 / 96.4853
+import property_common as common
+
+PROPERTY = "gas_stability"
+NEEDS_MP = True
+DESCRIPTION = "O2/CO2/H2O 气氛热力学稳定性：反应路径与反应能"
+
+SUPPORTED_GASES = ("O2", "CO2", "H2O")
+DEFAULT_PRESSURES = {"O2": 0.21, "CO2": 4.0e-4, "H2O": 0.03}  # atm
 R_EV_PER_K = 8.617333262e-5
 P0_PA = 1.0e5
 
-DEFAULT_PRESSURES = {"O2": 0.21, "CO2": 4.0e-4, "H2O": 0.03}
-SUPPORTED_GASES = ("O2", "CO2", "H2O")
-
-
-def _load_mp_api_key() -> str:
-    try:
-        from dotenv import load_dotenv
-
-        load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
-    except Exception:
-        pass
-    return os.environ.get("MP_API_KEY", "")
-
-
-MP_API_KEY = _load_mp_api_key()
-
+# Standard Gibbs energy of formation (kJ/mol) from NIST-JANAF.
 _GAS_JANAF = {
     "CO2": {
         "composition": {"C": 1, "O": 2},
@@ -72,463 +72,302 @@ _GAS_JANAF = {
     "O2": {"composition": {"O": 2}, "fg_kj": []},
 }
 
-_MP_ENTRY_CACHE: Dict[Tuple[str, Tuple[str, ...]], List[ComputedEntry]] = {}
+
+def parse_pressure_items(items: Optional[Sequence[str]]) -> Dict[str, float]:
+    pressures: Dict[str, float] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"--pressure 需要 GAS=atm 形式: {item}")
+        gas, value = item.split("=", 1)
+        gas = gas.strip().upper()
+        if gas not in SUPPORTED_GASES:
+            raise ValueError(f"不支持的气体 {gas}，仅支持 {list(SUPPORTED_GASES)}")
+        pressures[gas] = float(value)
+    return pressures
 
 
-def _doc_get(doc, key, default=None):
-    if isinstance(doc, dict):
-        return doc.get(key, default)
-    return getattr(doc, key, default)
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--gases", nargs="+", default=list(SUPPORTED_GASES), choices=list(SUPPORTED_GASES))
+    parser.add_argument("--temperature", type=float, default=300.0, help="温度 (K)")
+    parser.add_argument(
+        "--pressure", action="append", default=None, metavar="GAS=ATM",
+        help=f"分压覆盖，可重复；默认 {DEFAULT_PRESSURES}",
+    )
+    parser.add_argument("--tolerance", type=float, default=0.05, help="判稳容差 (eV/atom)")
 
 
-def _as_composition(value) -> Composition:
-    if isinstance(value, Composition):
-        return value
-    if isinstance(value, dict):
-        return Composition({Element(str(k)): float(v) for k, v in value.items()})
-    return Composition(str(value))
+def compute(prepared: common.Prepared, args: argparse.Namespace, context: common.Context) -> Dict:
+    comp = prepared.composition
+    gases = [str(gas).upper() for gas in args.gases]
+    pressures = {**DEFAULT_PRESSURES, **parse_pressure_items(args.pressure)}
+    pressures = {gas: float(pressures[gas]) for gas in gases}
+    temperature = float(args.temperature)
+
+    needed = {str(el) for el in comp.elements}
+    for gas in gases:
+        needed |= set(_GAS_JANAF[gas]["composition"])
+    entries = common.load_mp_entries(context.api_key, sorted(needed))
+    refs, missing = common.element_references(entries, sorted(needed))
+    if missing:
+        raise ValueError(f"MP 数据中缺少单质参考相: {missing}")
+
+    target = ComputedEntry(comp, prepared.energy_eV, entry_id="target", correction=0.0)
+    cell = {"atoms": int(comp.num_atoms)}
+    results: Dict[str, Dict] = {}
+    for gas in gases:
+        try:
+            if gas == "O2":
+                results[gas] = _oxygen(entries, target, refs, temperature, pressures[gas], args.tolerance)
+            else:
+                results[gas] = _closed_gas(entries, target, gas, refs, temperature, pressures[gas], args.tolerance)
+        except Exception as exc:
+            results[gas] = {"error": f"{type(exc).__name__}: {exc}"}
+            print(f"  [{gas}] 失败: {results[gas]['error']}")
+            continue
+        data = results[gas]
+        print(
+            f"  [{gas}] {'稳定' if data['stable'] else '不稳定'} | "
+            f"ΔE={data['reaction_energy_eV_per_atom']:.4f} eV/atom | {data['reaction']}"
+        )
+
+    reduced = comp.reduced_formula
+    reaction_rows, energy_rows = _table_rows(results, reduced, cell["atoms"])
+    reaction_columns = ["气体", f"反应路径（每 1 个 {reduced}）", "判定"]
+    energy_columns = ["气体", "每原子混合物", "每个气体分子", f"每 1 个 {reduced}", f"每个晶胞（{cell['atoms']} 原子）"]
+    subtitle = (
+        f"T = {temperature:.0f} K | "
+        + ", ".join(f"{gas} {pressures[gas]:.4g} atm" for gas in gases)
+        + f" | MLIP: {context.mlip} | 容差 {args.tolerance:g} eV/atom"
+    )
+    prefix = prepared.out_dir / f"gas_stability_{prepared.label}"
+
+    def verdict_color(_row, col, text):
+        if col == 2:
+            return "#1e8449" if text.startswith("稳定") else "#c0392b"
+        return None
+
+    files = {
+        "reaction_table": common.render_table(
+            prefix.with_name(prefix.name + "_reaction.png"),
+            f"气相稳定性：反应路径 — {prepared.formula}", subtitle,
+            reaction_columns, reaction_rows, [0.08, 0.70, 0.22],
+            width=13.0, wrap={1: 80}, left_columns=(1,), text_color=verdict_color,
+        ),
+        "energy_table": common.render_table(
+            prefix.with_name(prefix.name + "_energy.png"),
+            f"气相稳定性：反应能 ΔE — {prepared.formula}", subtitle,
+            energy_columns, energy_rows, [0.08, 0.23, 0.23, 0.23, 0.23],
+            width=13.0, fontsize=10.5,
+        ),
+    }
+    return {
+        "parameters": {
+            "temperature_K": temperature,
+            "pressures_atm": pressures,
+            "tolerance_eV_per_atom": float(args.tolerance),
+        },
+        "element_references_eV_per_atom": refs,
+        "gases": results,
+        "tables": {
+            "reaction": common.table_payload(reaction_columns, reaction_rows),
+            "energy": common.table_payload(energy_columns, energy_rows),
+        },
+        "files": files,
+        "notes": [
+            "固相竞争相为 MP GGA(PBE+U)，目标相能量为 MLIP，存在能标混用。",
+            "O2 为开放体系（μ_O 固定）；CO2/H2O 为闭系伪二元，取最放热反应。",
+            "反应能为负表示反应放热（热力学上会发生）；不含动力学/钝化层保护。",
+        ],
+    }
 
 
-def _load_mp_entries(api_key: str, elements: Sequence[str]) -> List[ComputedEntry]:
-    key = (api_key, tuple(sorted(elements)))
-    if key in _MP_ENTRY_CACHE:
-        return list(_MP_ENTRY_CACHE[key])
+# =============================================================================
+# 气体化学势
+# =============================================================================
 
-    from itertools import combinations
-
-    sorted_elements = sorted(elements)
-    subsystems = []
-    for size in range(1, len(sorted_elements) + 1):
-        for subset in combinations(sorted_elements, size):
-            subsystems.append("-".join(subset))
-
-    entries: List[ComputedEntry] = []
-    seen = set()
-    with MPRester(api_key) as mpr:
-        for chemsys in subsystems:
-            try:
-                docs = mpr.materials.thermo.search(
-                    chemsys=chemsys,
-                    fields=[
-                        "formula_pretty", "energy_per_atom", "composition",
-                        "material_id", "thermo_type", "deprecated",
-                    ],
-                )
-                for doc in docs:
-                    if _doc_get(doc, "deprecated"):
-                        continue
-                    ttype = _doc_get(doc, "thermo_type")
-                    tname = getattr(ttype, "value", str(ttype)) if ttype is not None else ""
-                    if tname and tname != "GGA_GGA+U":
-                        continue
-                    mid = str(_doc_get(doc, "material_id"))
-                    if mid in seen:
-                        continue
-                    seen.add(mid)
-                    comp = _as_composition(_doc_get(doc, "composition"))
-                    entries.append(
-                        ComputedEntry(
-                            composition=comp,
-                            energy=float(_doc_get(doc, "energy_per_atom")) * comp.num_atoms,
-                            entry_id=mid,
-                            correction=0.0,
-                        )
-                    )
-            except Exception:
-                continue
-
-    _MP_ENTRY_CACHE[key] = entries
-    return list(entries)
-
-
-def _extract_element_refs(
-    entries: Sequence[ComputedEntry], symbols: Sequence[str]
-) -> Tuple[Dict[str, float], List[str]]:
-    refs: Dict[str, float] = {}
-    missing: List[str] = []
-    for symbol in symbols:
-        element = Element(symbol)
-        values = [
-            entry.energy_per_atom
-            for entry in entries
-            if entry.composition.is_element
-            and entry.composition.elements[0] == element
-        ]
-        if values:
-            refs[symbol] = float(min(values))
-        else:
-            missing.append(symbol)
-    return refs, missing
-
-
-def universal_structure_parser(
-    material_id: Optional[str] = None,
-    struct_id: Optional[str] = None,
-    structure: Optional[Structure] = None,
-    symbols: Optional[Sequence[str]] = None,
-    positions: Optional[Sequence[Sequence[float]]] = None,
-    cell: Optional[Sequence[Sequence[float]]] = None,
-    api_key: Optional[str] = None,
-) -> Optional[Structure]:
-    if structure is not None:
-        return structure
-    if symbols is not None and positions is not None and cell is not None:
-        return Structure(Lattice(cell), list(symbols), list(positions))
-    identifier = material_id or struct_id
-    if identifier:
-        key = api_key or MP_API_KEY
-        with MPRester(key) as mpr:
-            return mpr.get_structure_by_material_id(identifier)
-    return None
-
-
-class _CHGNetEngine:
-    def __init__(self) -> None:
-        self._model = None
-
-    def calculate_energy(self, structure: Structure) -> Dict[str, float]:
-        from chgnet.model import CHGNet
-
-        if self._model is None:
-            self._model = CHGNet.load()
-        result = self._model.predict_structure(structure)
-        return {"energy": float(result["e"])}
-
-
-_engine = _CHGNetEngine()
-
-
-def _fg_gas_eV_per_formula(gas: str, temperature: float) -> float:
-    data = _GAS_JANAF.get(gas)
-    if not data or not data["fg_kj"]:
-        return 0.0
-    temps = np.array([item[0] for item in data["fg_kj"]])
-    values = np.array([item[1] for item in data["fg_kj"]])
-    fg_kj = float(np.interp(float(temperature), temps, values))
-    return fg_kj * EV_PER_KJ_MOL
-
-
-def _element_mu_at_temperature(
-    symbol: str, elem_ref: float, temperature: float, pressure_pa: float
-) -> float:
+def _element_mu(symbol: str, ref: float, temperature: float, pressure_pa: float) -> float:
     if symbol in ("O", "H", "N", "F", "Cl"):
-        return elem_ref + InterfacialReactivity.get_chempot_correction(
-            symbol, temperature, pressure_pa
-        )
-    return elem_ref
+        return ref + InterfacialReactivity.get_chempot_correction(symbol, temperature, pressure_pa)
+    return ref
 
 
-def _gas_mu_eV_per_formula(
-    gas: str,
-    temperature: float,
-    pressure_atm: float,
-    elem_refs: Dict[str, float],
-) -> float:
-    pressure_pa = max(float(pressure_atm), 1e-12) * 101325.0
-    pressure_term = R_EV_PER_K * temperature * np.log(pressure_pa / P0_PA)
-    composition = Composition(_GAS_JANAF[gas]["composition"])
-
-    if gas == "O2":
-        return 2.0 * _element_mu_at_temperature(
-            "O", elem_refs["O"], temperature, pressure_pa
-        )
-
-    formation = _fg_gas_eV_per_formula(gas, temperature)
-    element_part = 0.0
-    for symbol, amount in composition.items():
-        element_part += amount * _element_mu_at_temperature(
-            str(symbol), elem_refs[str(symbol)], temperature, P0_PA
-        )
-    return formation + element_part + pressure_term
+def _gas_mu_per_formula(gas: str, temperature: float, pressure_atm: float, refs: Dict[str, float]) -> float:
+    data = _GAS_JANAF[gas]
+    temps = [item[0] for item in data["fg_kj"]]
+    values = [item[1] for item in data["fg_kj"]]
+    formation = float(np.interp(temperature, temps, values)) / common.EV_TO_KJ_PER_MOL
+    elements = sum(
+        amount * _element_mu(symbol, refs[symbol], temperature, P0_PA)
+        for symbol, amount in data["composition"].items()
+    )
+    pressure_pa = max(pressure_atm, 1e-12) * 101325.0
+    return formation + elements + R_EV_PER_K * temperature * np.log(pressure_pa / P0_PA)
 
 
-def _format_amount(value: float) -> str:
-    text = f"{float(value):.4f}".rstrip("0").rstrip(".")
-    return text if text not in {"", "-0"} else "0"
-
+# =============================================================================
+# 反应与反应能
+# =============================================================================
 
 def _format_term(amount: float, formula: str) -> str:
-    if abs(amount - 1.0) < 1e-9:
+    if abs(amount - 1.0) < 1e-6:
         return formula
-    return f"{_format_amount(amount)} {formula}"
+    return f"{amount:.4f}".rstrip("0").rstrip(".") + f" {formula}"
 
 
-def format_open_system_reaction(
-    formula: str, decomposition: Dict[str, float]
-) -> str:
-    """把 O2 开放体系的 GPD 分解结果写成配平的反应方程式。
-
-    decomposition 的 amount 是 pymatgen 的重心坐标（按闭合元素原子分数
-    归一），需换算成目标相每 1 个化学式对应的产物摩尔数，再由 O 平衡
-    求 O2 系数。
-    """
-    target = Composition(formula)
-    target_closed = sum(
-        amount for symbol, amount in target.items() if str(symbol) != "O"
-    )
-    if not decomposition or target_closed <= 0:
-        return ""
-
-    products = []
-    oxygen_products = 0.0
-    for product_formula, amount in decomposition.items():
-        product = Composition(product_formula)
-        closed = sum(
-            value for symbol, value in product.items() if str(symbol) != "O"
-        )
-        if closed <= 0:
-            continue
-        moles = float(amount) * target_closed / closed
-        if moles <= 1e-8:
-            continue
-        products.append((product_formula, moles))
-        oxygen_products += moles * float(product.get("O", 0.0))
-    if not products:
-        return ""
-
-    oxygen_target = float(target.get("O", 0.0))
-    o2 = (oxygen_products - oxygen_target) / 2.0
-    left = [formula]
-    if o2 > 1e-8:
-        left.append(_format_term(o2, "O2"))
-    right = [_format_term(moles, name) for name, moles in products]
-    if o2 < -1e-8:
-        right.append(_format_term(-o2, "O2"))
+def _equation(coefficients: Dict[str, float]) -> str:
+    left = [_format_term(-value, name) for name, value in coefficients.items() if value < -1e-8]
+    right = [_format_term(value, name) for name, value in coefficients.items() if value > 1e-8]
     return " + ".join(left) + " -> " + " + ".join(right)
 
 
-def analyze_gas_stability(
-    material_id: str | None = None,
-    struct_id: str | None = None,
-    symbols: list | None = None,
-    positions: list | None = None,
-    cell: list | None = None,
-    total_energy: float | None = None,
-    gases: list | None = None,
-    temperature: float = 300.0,
-    pressures: dict | None = None,
-    gas_thermo_table: dict | None = None,
-    make_plot: bool = False,
-    save_format: str = "png",
-    tolerance: float = 0.05,
-    output_prefix: str | None = None,
-    api_key: str | None = None,
-    structure: Structure | None = None,
-) -> dict:
-    if gases is None:
-        gases = ["O2", "CO2", "H2O"]
-    gases = [str(g).upper() for g in gases]
-    invalid = [g for g in gases if g not in SUPPORTED_GASES]
-    if invalid:
-        return {"error": f"不支持的气体 {invalid}, 仅支持 {list(SUPPORTED_GASES)}"}
-
-    key = api_key or MP_API_KEY
-    if not key:
-        return {"error": "缺少 MP_API_KEY：请设置环境变量或项目根目录 .env"}
-
-    if gas_thermo_table:
-        for name, data in gas_thermo_table.items():
-            if name in _GAS_JANAF and data:
-                _GAS_JANAF[name] = {**_GAS_JANAF[name], **data}
-
-    structure = universal_structure_parser(
-        material_id, struct_id, structure, symbols, positions, cell, key
-    )
-    if structure is None or not hasattr(structure, "composition"):
-        return {"error": "未获取到有效结构。请检查 material_id 或 symbols+positions+cell。"}
-
-    # Oxidized CIF species must be neutral Elements for MP queries and PhaseDiagram.
-    target_comp = structure.composition.element_composition
-    if total_energy is None:
-        try:
-            total_energy = float(_engine.calculate_energy(structure)["energy"]) * len(structure)
-            energy_source = "CHGNet 0K single point"
-        except Exception as exc:
-            return {"error": f"CHGNet 单点能计算失败: {type(exc).__name__}: {exc}"}
-    else:
-        total_energy = float(total_energy)
-        energy_source = "user-provided"
-
-    target_entry = ComputedEntry(
-        composition=target_comp,
-        energy=total_energy,
-        entry_id="gas_stability_target",
-        correction=0.0,
-    )
-
-    needed = {str(el) for el in target_comp.elements}
-    for gas in gases:
-        needed |= {str(el) for el in Composition(_GAS_JANAF[gas]["composition"]).elements}
-    needed_sorted = sorted(needed)
-
-    try:
-        mp_entries = _load_mp_entries(key, needed_sorted)
-    except Exception as exc:
-        return {"error": f"MP 竞争相拉取失败: {type(exc).__name__}: {exc}"}
-    if not mp_entries:
-        return {"error": f"MP 竞争相为空 (chemsys={needed_sorted})"}
-
-    elem_refs, missing = _extract_element_refs(mp_entries, needed_sorted)
-    if missing:
-        return {"error": f"MP 数据中缺少以下单质参考相: {missing}"}
-
-    default_pressures = dict(DEFAULT_PRESSURES)
-    default_pressures.update(pressures or {})
-    pmap = {gas: float(default_pressures.get(gas, 0.21)) for gas in gases}
-
-    sample_syms = {str(el) for el in target_comp.elements}
-    results: Dict[str, dict] = {}
-    notes: List[str] = [
-        "固相为 MP GGA(PBE+U) 口径；目标相为 MLP 时存在能标混用。",
-        "O2: e_above_hull 以扣除 O 后的骨架原子数归一。",
-        "CO2/H2O: reaction_energy 取 tie-line 内部最放热反应；bulk_decomposition_energy 是目标相自身分解能。",
-        "结果为热力学判据，不含动力学/钝化层保护。",
-    ]
-
-    for gas in gases:
-        gas_comp = Composition(_GAS_JANAF[gas]["composition"])
-        gas_syms = {str(el) for el in gas_comp.elements}
-        allowed = sample_syms | gas_syms
-        entries_g = [
-            entry for entry in mp_entries
-            if {str(el) for el in entry.elements} <= allowed
-        ]
-
-        if gas == "O2":
-            mu_O = _element_mu_at_temperature(
-                "O", elem_refs["O"], temperature, pmap[gas] * 101325.0
-            )
-            chempots = {Element("O"): mu_O}
-            try:
-                gpd = GrandPotentialPhaseDiagram(entries_g, chempots)
-                target_gpd = GrandPotPDEntry(target_entry, chempots)
-                decomp_dict, e_above = gpd.get_decomp_and_e_above_hull(
-                    target_gpd, check_stable=False, on_error="ignore"
-                )
-            except Exception as exc:
-                results[gas] = {"error": f"{type(exc).__name__}: {exc}"}
-                continue
-
-            decomposition: Dict[str, float] = {}
-            if decomp_dict:
-                for entry, amount in decomp_dict.items():
-                    original = getattr(entry, "original_entry", entry)
-                    formula = original.composition.reduced_formula
-                    if formula not in (target_comp.reduced_formula, "O2"):
-                        decomposition[formula] = float(amount)
-
-            stable = e_above is not None and e_above <= tolerance
-            results[gas] = {
-                "mode": "open_system",
-                "mu_O_eV_per_atom": round(mu_O, 6),
-                "e_above_hull_eV_per_atom": round(e_above, 6) if e_above is not None else None,
-                "stable": bool(stable),
-                "decomposition": decomposition,
-                "reaction": format_open_system_reaction(
-                    str(target_comp.reduced_formula), decomposition
-                ),
-            }
-            continue
-
-        mu_gas = _gas_mu_eV_per_formula(gas, temperature, pmap[gas], elem_refs)
-        gas_entry = ComputedEntry(
-            composition=gas_comp,
-            energy=mu_gas,
-            entry_id=f"gas_{gas}",
-            correction=0.0,
-        )
-        try:
-            pd = PhaseDiagram(entries_g + [gas_entry, target_entry])
-            reactivity = InterfacialReactivity(
-                target_comp, gas_comp, pd, use_hull_energy=False
-            )
-            kinks = reactivity.get_kinks()
-            interior = [item for item in kinks if 1e-8 < item[1] < 1.0 - 1e-8]
-            bulk_kinks = [item for item in kinks if np.isclose(item[1], 1.0, atol=1e-8)]
-            if interior:
-                index, x_min, e_min, reaction, e_min_kj = min(
-                    interior, key=lambda item: item[2]
-                )
-                products = [prod.reduced_formula for prod in reaction.products]
-                reaction_text = str(reaction)
-            else:
-                x_min, e_min, e_min_kj = 0.0, 0.0, 0.0
-                products = []
-                reaction_text = "no reaction with gas"
-            bulk_e = min((item[2] for item in bulk_kinks), default=0.0)
-        except Exception as exc:
-            results[gas] = {"error": f"{type(exc).__name__}: {exc}"}
-            continue
-
-        stable = e_min >= -tolerance
-        results[gas] = {
-            "mode": "closed_pseudo_binary",
-            "mu_gas_eV_per_formula": round(mu_gas, 6),
-            "reaction_energy_eV_per_atom": round(e_min, 6),
-            "reaction_energy_kJ_per_mol": round(e_min_kj, 3),
-            "bulk_decomposition_energy_eV_per_atom": round(bulk_e, 6),
-            "stable": bool(stable),
-            "mixing_ratio": round(float(x_min), 6),
-            "products": products,
-            "reaction": reaction_text,
-        }
-
-    result: Dict[str, object] = {
-        "formula": str(target_comp.reduced_formula),
-        "temperature_K": float(temperature),
-        "pressures_atm": pmap,
-        "energy_source": energy_source,
-        "energy_per_atom_eV": round(total_energy / len(structure), 6),
-        "tolerance_eV_per_atom": float(tolerance),
-        "element_references_eV_per_atom": {
-            symbol: round(float(ref), 6) for symbol, ref in elem_refs.items()
-        },
-        "gases": results,
-        "notes": notes,
+def _energies(delta_formula: float, n_gas: float, gas_atoms: int, formula_atoms: float, cell_units: float) -> Dict:
+    """ΔE per target formula unit -> all reporting bases."""
+    mixture_atoms = formula_atoms + n_gas * gas_atoms
+    per_atom = delta_formula / mixture_atoms if mixture_atoms > 0 else 0.0
+    per_gas = delta_formula / n_gas if n_gas > 1e-8 else None
+    k = common.EV_TO_KJ_PER_MOL
+    return {
+        "per_mixture_atom": {"eV": per_atom, "kJ_per_mol": per_atom * k},
+        "per_gas_molecule": {"eV": per_gas, "kJ_per_mol": per_gas * k if per_gas is not None else None},
+        "per_formula_unit": {"eV": delta_formula, "kJ_per_mol": delta_formula * k},
+        "per_cell": {"eV": delta_formula * cell_units, "formula_units": cell_units},
     }
 
-    if make_plot:
-        try:
-            result["plot"] = _plot_gas_stability(result, output_prefix, save_format)
-        except Exception as exc:
-            notes.append(f"绘图失败: {type(exc).__name__}: {exc}")
 
-    return result
+def _no_reaction(gas: str, reduced: str, formula_atoms: float, cell_units: float) -> Dict:
+    return {
+        "reaction": "无反应",
+        "reaction_coefficients": {},
+        "products": [],
+        "gas_molecules_per_formula": 0.0,
+        "energies": _energies(0.0, 0.0, 0, formula_atoms, cell_units),
+    }
 
 
-def _plot_gas_stability(result: dict, output_prefix: str | None, save_format: str) -> str:
-    import matplotlib
+def _oxygen(entries, target: ComputedEntry, refs, temperature, pressure_atm, tolerance) -> Dict:
+    comp = target.composition
+    reduced, cell_units = comp.get_reduced_formula_and_factor()
+    reduced_comp = Composition(reduced)
+    formula_atoms = reduced_comp.num_atoms
+    mu_o = _element_mu("O", refs["O"], temperature, pressure_atm * 101325.0)
+    chempots = {Element("O"): mu_o}
+    allowed = {str(el) for el in comp.elements} | {"O"}
+    gas_entries = [e for e in entries if {str(el) for el in e.elements} <= allowed]
+    gpd = GrandPotentialPhaseDiagram(gas_entries, chempots)
+    decomp, e_above = gpd.get_decomp_and_e_above_hull(
+        GrandPotPDEntry(target, chempots), check_stable=False, on_error="ignore"
+    )
+    if e_above is None:
+        raise RuntimeError("GPD 无法计算目标相的 E_above_hull")
+    stable = e_above <= tolerance
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    # GPD amounts are fractions of closed (non-O) atoms; convert to moles per formula unit.
+    closed = sum(v for el, v in reduced_comp.items() if str(el) != "O")
+    coefficients: Dict[str, float] = {}
+    for entry, amount in (decomp or {}).items():
+        name = getattr(entry, "original_entry", entry).composition.reduced_formula
+        product_closed = sum(v for el, v in Composition(name).items() if str(el) != "O")
+        if name in (reduced, "O2") or product_closed <= 0 or amount <= 1e-8:
+            continue
+        coefficients[name] = coefficients.get(name, 0.0) + float(amount) * closed / product_closed
 
-    gases = list(result["gases"].keys())
-    driving = []
-    labels = []
-    for gas in gases:
-        data = result["gases"][gas]
-        if "e_above_hull_eV_per_atom" in data and data["e_above_hull_eV_per_atom"] is not None:
-            value = float(data["e_above_hull_eV_per_atom"])
-        elif data.get("reaction_energy_eV_per_atom") is not None:
-            value = -float(data["reaction_energy_eV_per_atom"])
-        else:
-            value = 0.0
-        driving.append(value)
-        labels.append(f"{gas}\n{'stable' if data.get('stable') else 'unstable'}")
+    base = {"mode": "open_system", "mu_O_eV_per_atom": mu_o, "e_above_hull_eV_per_atom": e_above, "stable": stable}
+    if not coefficients or e_above <= 1e-6:
+        return {**base, **_no_reaction("O2", reduced, formula_atoms, cell_units), "reaction_energy_eV_per_atom": 0.0}
 
-    fig, ax = plt.subplots(figsize=(6.4, 4.2))
-    colors = ["#27ae60" if value <= 0 else "#e74c3c" for value in driving]
-    ax.bar(gases, driving, color=colors, edgecolor="black", linewidth=0.6)
-    ax.axhline(0.0, color="0.3", linewidth=0.8)
-    ax.set_ylabel("Decomposition driving force (eV/atom)")
-    ax.set_title(f"Gas stability — {result['formula']} @ {result['temperature_K']:.0f} K")
-    ax.set_xticks(range(len(gases)))
-    ax.set_xticklabels(labels, fontsize=9)
-    ax.grid(axis="y", alpha=0.25, linestyle="--")
-    fig.tight_layout()
+    oxygen_out = sum(n * Composition(name).get("O", 0.0) for name, n in coefficients.items())
+    n_o2 = (oxygen_out - reduced_comp.get("O", 0.0)) / 2.0
+    equation = {reduced: -1.0, "O2": -n_o2, **coefficients}
+    delta = -e_above * closed
+    energies = _energies(delta, max(n_o2, 0.0), 2, formula_atoms, cell_units)
+    return {
+        **base,
+        "reaction": _equation(equation),
+        "reaction_coefficients": equation,
+        "products": list(coefficients),
+        "gas_molecules_per_formula": n_o2,
+        "energies": energies,
+        "reaction_energy_eV_per_atom": energies["per_mixture_atom"]["eV"],
+    }
 
-    prefix = output_prefix or "gas_stability"
-    path = f"{prefix}.{save_format}"
-    fig.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    return path
+
+def _closed_gas(entries, target: ComputedEntry, gas, refs, temperature, pressure_atm, tolerance) -> Dict:
+    comp = target.composition
+    reduced, cell_units = comp.get_reduced_formula_and_factor()
+    formula_atoms = Composition(reduced).num_atoms
+    gas_comp = Composition(_GAS_JANAF[gas]["composition"])
+    mu_gas = _gas_mu_per_formula(gas, temperature, pressure_atm, refs)
+    allowed = {str(el) for el in comp.elements} | {str(el) for el in gas_comp.elements}
+    gas_entries = [e for e in entries if {str(el) for el in e.elements} <= allowed]
+    pd = PhaseDiagram(gas_entries + [ComputedEntry(gas_comp, mu_gas, entry_id=f"gas_{gas}"), target])
+    kinks = InterfacialReactivity(comp, gas_comp, pd, use_hull_energy=False).get_kinks()
+    interior = [k for k in kinks if 1e-8 < k[1] < 1.0 - 1e-8]
+
+    base = {"mode": "closed_pseudo_binary", "mu_gas_eV_per_formula": mu_gas}
+    if not interior or min(k[2] for k in interior) >= 0:
+        return {**base, "stable": True, "mixing_ratio": None, "reaction_energy_eV_per_atom": 0.0,
+                **_no_reaction(gas, reduced, formula_atoms, cell_units)}
+
+    _, x_mix, e_min, reaction, _ = min(interior, key=lambda k: k[2])
+    # Renormalize the balanced reaction to one target formula unit.
+    coefficients: Dict[str, float] = {}
+    for item, coeff in zip(reaction.all_comp, reaction.coeffs):
+        name, factor = item.get_reduced_formula_and_factor()
+        coefficients[name] = coefficients.get(name, 0.0) + float(coeff) * factor
+    scale = -1.0 / coefficients[reduced]
+    coefficients = {name: value * scale for name, value in coefficients.items() if abs(value) > 1e-10}
+    n_gas = -coefficients.get(gas_comp.reduced_formula, 0.0)
+    delta = e_min * (formula_atoms + n_gas * gas_comp.num_atoms)
+    energies = _energies(delta, n_gas, int(gas_comp.num_atoms), formula_atoms, cell_units)
+    return {
+        **base,
+        "stable": bool(e_min >= -tolerance),
+        "mixing_ratio": float(x_mix),
+        "reaction": _equation(coefficients),
+        "reaction_coefficients": coefficients,
+        "products": [name for name, value in coefficients.items() if value > 0],
+        "gas_molecules_per_formula": n_gas,
+        "energies": energies,
+        "reaction_energy_eV_per_atom": float(e_min),
+    }
+
+
+# =============================================================================
+# 表格
+# =============================================================================
+
+def _verdict(gas: str, data: Dict) -> str:
+    if data.get("stable"):
+        return "稳定（在容差内）"
+    strong = (data.get("reaction_energy_eV_per_atom") or 0.0) < -1.0
+    name = {"O2": "氧化分解", "CO2": "碳化反应", "H2O": "水解反应"}[gas]
+    return ("强" if strong else "") + name
+
+
+def _table_rows(results: Dict[str, Dict], reduced: str, cell_atoms: int) -> Tuple[List, List]:
+    reaction_rows, energy_rows = [], []
+    for gas, data in results.items():
+        if data.get("error"):
+            reaction_rows.append([gas, data["error"], "计算失败"])
+            energy_rows.append([gas, "—", "—", "—", "—"])
+            continue
+        e = data["energies"]
+        reaction_rows.append([gas, data["reaction"], _verdict(gas, data)])
+
+        def pair(block, unit):
+            if block.get("eV") is None:
+                return "—"
+            return f"{common.fmt(block['eV'], 4, unit)}\n({common.fmt(block['kJ_per_mol'], 1, 'kJ/mol')})"
+
+        energy_rows.append([
+            gas,
+            pair(e["per_mixture_atom"], "eV/atom"),
+            pair(e["per_gas_molecule"], f"eV/{gas}"),
+            pair(e["per_formula_unit"], "eV"),
+            common.fmt(e["per_cell"]["eV"], 2, "eV"),
+        ])
+    return reaction_rows, energy_rows
+
+
+if __name__ == "__main__":
+    raise SystemExit(common.cli_main(__import__(__name__)))

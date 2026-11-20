@@ -82,8 +82,7 @@ profiles/default.json 是完整模板：输入 TSV、输出根目录、批量配
 
 说明
 ----
-* 规划器要求 "base" 列是具体母体化学式（例如 Li6PS5Cl），不再接受
-  族标签。它优先选择阶段更少且已有本地 CIF 的母体。
+* 规划器要求 "base" 列是具体母体化学式（例如 Li6PS5Cl），优先选择阶段更少且已有本地 CIF 的母体。
 * 本地 parent CIF 会在 basestru/（递归子目录）、output/、output_local/、
   profile 输出根目录及其 _stages/ 中查找。找不到时，除非指定 --no-mp，
   否则允许 generate_stru.py 回退到 Materials Project。
@@ -100,7 +99,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import itertools
 import json
 import math
 import os
@@ -112,7 +110,6 @@ import time
 import traceback
 from collections import defaultdict
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -139,6 +136,17 @@ try:
 except ImportError:  # imported as main.batch_generate
     from main.generation_params import add_engine_arguments
 
+try:
+    from oxidation_states import (
+        find_neutral_valence_model,
+        oxidation_candidates as _oxidation_candidates,
+    )
+except ImportError:  # imported as main.batch_generate
+    from main.oxidation_states import (
+        find_neutral_valence_model,
+        oxidation_candidates as _oxidation_candidates,
+    )
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 GENERATE = SCRIPT_DIR / "generate_stru.py"
@@ -153,14 +161,12 @@ try:
     from run_property import (
         find_local as find_local_structure,
         mp_lookup as mp_lookup_structure,
-        parse_structure as parse_property_structure,
         resolve_api_key as resolve_property_api_key,
     )
 except ImportError:  # imported as main.batch_generate
     from property_calculation.run_property import (
         find_local as find_local_structure,
         mp_lookup as mp_lookup_structure,
-        parse_structure as parse_property_structure,
         resolve_api_key as resolve_property_api_key,
     )
 
@@ -168,7 +174,6 @@ from property_jobs import (
     PropertyJob,
     job_is_done,
     read_json as read_property_json,
-    validate_result as validate_property_result,
     write_job_status,
     write_json_atomic as write_property_json_atomic,
     write_property_indexes,
@@ -245,63 +250,6 @@ ADAPTIVE_N_RELAX_MIN = 3
 # 每项为 {"formula": 目标化学式, "base": 母体化学式}。
 PROFILE_TASKS: Optional[List[Dict[str, str]]] = None
 PROFILE_PROPERTIES: Optional[Dict] = None
-
-# 仅用于规划和 Li 电荷平衡的价态覆盖。
-# pymatgen 的 common_oxidation_states 返回多个候选，且首候选对 P/Fe/W 等
-# 不一定是本项目需要的价态；这里只覆盖这些元素，其余直接走 pymatgen。
-PREFERRED_OX = {
-    "P": 5,
-    "As": 5,
-    "Sb": 5,
-    "Si": 4,
-    "Sn": 4,
-    "Ge": 4,
-    "Fe": 3,
-    "W": 5,
-    "H": 1,
-}
-
-AMBIGUOUS_OX = {
-    "S": (-2, 6),
-    "W": (5, 6, 4),
-    "As": (5, 3),
-    "Sb": (5, 3),
-    "Sn": (4, 2),
-    "Fe": (3, 2),
-}
-
-NOBLE_GASES = {"He", "Ne", "Ar", "Kr", "Xe", "Rn"}
-
-
-@lru_cache(maxsize=None)
-def _common_oxidation_states(symbol: str) -> Tuple[int, ...]:
-    """用 pymatgen 获取元素常见价态；失败时返回空元组。"""
-    try:
-        from pymatgen.core import Element
-
-        element = Element(symbol)
-        states = element.common_oxidation_states or element.oxidation_states
-        values = [
-            int(round(float(state)))
-            for state in states
-            if isinstance(state, (int, float))
-            and abs(float(state) - round(float(state))) < 1e-9
-        ]
-        return tuple(dict.fromkeys(values))
-    except Exception:
-        return ()
-
-
-def _oxidation_candidates(symbol: str) -> Tuple[int, ...]:
-    """项目偏好价态优先，随后补充 pymatgen 的常见价态。"""
-    preferred: List[int] = []
-    if symbol in PREFERRED_OX:
-        preferred.append(PREFERRED_OX[symbol])
-    preferred.extend(AMBIGUOUS_OX.get(symbol, ()))
-    candidates = list(dict.fromkeys(preferred + list(_common_oxidation_states(symbol))))
-    if not candidates and symbol in NOBLE_GASES:
-        candidates = [0]
-    return tuple(candidates)
 
 CATIONS = {
     "Li", "P", "As", "Sb", "Si", "Sn", "Ge", "Zr",
@@ -399,42 +347,10 @@ def charge(counts: Dict[str, float], oxidation: Dict[str, int]) -> float:
 
 
 def find_valence_model(*formulas: str) -> Optional[Dict[str, int]]:
-    """为所有化学式寻找一致的氧化态分配。
-
-    优先使用项目内的偏好价态；不平衡时再尝试 pymatgen 提供的常见价态。
-    组合数上限 4096，避免复杂体系组合爆炸。
-    """
-    elements = set()
-    for formula in formulas:
-        elements.update(parse_formula(formula))
-
-    candidates = {element: _oxidation_candidates(element) for element in elements}
-    if any(not states for states in candidates.values()):
-        return None
-
-    oxidation = {element: states[0] for element, states in candidates.items()}
-    if all(abs(charge(parse_formula(formula), oxidation)) < 1e-4 for formula in formulas):
-        return oxidation
-
-    variable = sorted(
-        (element for element, states in candidates.items() if len(states) > 1),
-        key=lambda element: (len(candidates[element]), element),
+    """Find one oxidation-state assignment shared by all formulas."""
+    return find_neutral_valence_model(
+        *(parse_formula(formula) for formula in formulas)
     )
-    max_combinations = 4096
-    chosen: List[str] = []
-    total = 1
-    for element in variable:
-        if total * len(candidates[element]) > max_combinations:
-            break
-        chosen.append(element)
-        total *= len(candidates[element])
-
-    for values in itertools.product(*(candidates[element] for element in chosen)):
-        trial = dict(oxidation)
-        trial.update(zip(chosen, values))
-        if all(abs(charge(parse_formula(formula), trial)) < 1e-4 for formula in formulas):
-            return trial
-    return None
 
 
 def charge_balanced_li(counts: Dict[str, float], oxidation: Dict[str, int]) -> float:
@@ -522,7 +438,10 @@ def plan_path(
     oxidation: Dict[str, int],
     max_depth: int = 4,
 ) -> Optional[List[Tuple[str, str, float, str, float]]]:
-    """返回 [(host, dopant, amount, intermediate_formula, charge), ...]。"""
+    """Return [(host, dopant, amount, intermediate_formula, charge), ...].
+
+    Try non-Li substitutions first and use Li sites only as a fallback.
+    """
 
     def recurse(
         state: Dict[str, float],
@@ -542,14 +461,12 @@ def plan_path(
         hosts = [
             element
             for element in elements
-            if element != "Li"
-            and state.get(element, 0.0) > target_counts.get(element, 0.0) + 1e-6
+            if state.get(element, 0.0) > target_counts.get(element, 0.0) + 1e-6
         ]
         dopants = [
             element
             for element in elements
-            if element != "Li"
-            and state.get(element, 0.0) < target_counts.get(element, 0.0) - 1e-6
+            if state.get(element, 0.0) < target_counts.get(element, 0.0) - 1e-6
         ]
 
         pairs: List[Tuple[float, str, str]] = []
@@ -563,7 +480,15 @@ def plan_path(
                 )
                 if amount > 1e-6:
                     pairs.append((amount, host, dopant))
-        pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+        # Prefer framework/anion substitutions; use Li sites only when needed.
+        pairs.sort(
+            key=lambda item: (
+                "Li" in (item[1], item[2]),
+                -item[0],
+                item[1],
+                item[2],
+            )
+        )
 
         for amount, host, dopant in pairs:
             next_state = dict(state)
@@ -725,6 +650,11 @@ def plan_task(
         return None, [], (
             f"base/target 含不支持的元素 {', '.join(unknown)}: {task.label}"
         )
+    if find_valence_model(task.formula) is None:
+        return None, [], (
+            f"target 电荷不守恒: {task.formula}；"
+            "在支持的氧化态组合下总电荷无法配平为 0"
+        )
     parents = [task.label]
 
     best_score = None
@@ -781,8 +711,11 @@ def plan_task(
             continue
 
         path = plan_path(parent_counts, target_counts, oxidation)
-        if path is None:
-            reasons.append(f"{parent}: 找不到 host->dopant 取代路径")
+        if not path:
+            reasons.append(
+                f"{parent}: 找不到 host->dopant 取代路径"
+                "（只有元素增减而没有 1:1 取代时也不受支持）"
+            )
             continue
 
         last_counts = parse_formula(path[-1][3])
@@ -1966,11 +1899,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--ec-window-plots",
-        action="store_true",
-        help="电化学窗口后处理同时导出相图/巨势图 PNG+DAT（较慢）",
-    )
-    parser.add_argument(
         "--ec-window-tolerance",
         type=float,
         default=0.05,
@@ -1982,26 +1910,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="计算形成能与相稳定性（MP 凸包），结果写回各目标目录",
     )
     parser.add_argument(
-        "--thermo-energy-source",
-        default="auto",
-        choices=["auto", "generated", "mp", "chgnet"],
-        help="形成能/相稳定性目标相能量来源",
-    )
-    parser.add_argument(
         "--thermo-tolerance",
         type=float,
         default=0.05,
         help="相稳定性判稳容差 (eV/atom)",
     )
     parser.add_argument(
-        "--ec-window-energy-source",
-        default="auto",
-        choices=["auto", "generated", "mp", "chgnet", "mace"],
-        help=(
-            "目标相能量来源：auto=有 summary 用 MLP，否则 MP/CHGNet；"
-            "generated=本次生成流程的 MLIP 能量；mp=Materials Project 同化学式条目；"
-            "chgnet=CHGNet 0K 单点能；mace=MACE 0K 单点能"
-        ),
+        "--property-mlip",
+        default="chgnet",
+        choices=[name for name in MLIP_CHOICES if name != "none"],
+        help="所有性质计算共用的 MLIP（弛豫 + 能量/力），与结构生成的 --mlip 独立",
     )
     parser.add_argument(
         "--gas-stability",
@@ -2012,13 +1930,6 @@ def build_parser() -> argparse.ArgumentParser:
             "结构生成结束后，对每个 best_structure.cif 计算 O2/CO2/H2O 气氛稳定性，"
             "结果写回各目标目录并汇总为 gas_stability_summary.csv"
         ),
-    )
-    parser.add_argument(
-        "--gas-stability-plots",
-        "--water-stability-plots",
-        dest="gas_stability_plots",
-        action="store_true",
-        help="气氛稳定性后处理同时导出柱状图",
     )
     parser.add_argument(
         "--gas-stability-temperature",
@@ -2046,26 +1957,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--elastic-plots",
-        action="store_true",
-        help="弹性计算同时导出方向杨氏模量极坐标图",
-    )
-    parser.add_argument(
-        "--elastic-mlip",
-        default="chgnet",
-        choices=[name for name in MLIP_CHOICES if name != "none"],
-        help="弹性计算使用的 MLIP；机械性能默认 CHGNet",
-    )
-    parser.add_argument(
         "--elastic-strain",
         type=float,
         default=0.005,
         help="弹性常数有限差分应变幅度",
     )
     parser.add_argument(
-        "--elastic-no-relax",
+        "--property-no-relax",
         action="store_true",
-        help="弹性计算直接使用输入结构，不做 MLIP 弛豫",
+        help="性质计算直接使用输入结构，不做 MLIP 弛豫",
     )
     parser.add_argument(
         "--msd",
@@ -2076,17 +1976,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--msd-plots",
-        action="store_true",
-        help="MSD 计算同时导出 MSD-时间曲线图",
-    )
-    parser.add_argument(
-        "--msd-mlip",
-        default="chgnet",
-        choices=[name for name in MLIP_CHOICES if name != "none"],
-        help="MSD 计算使用的 MLIP；性质计算默认 CHGNet",
-    )
-    parser.add_argument(
         "--msd-temperature",
         type=float,
         default=600.0,
@@ -2095,8 +1984,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--msd-steps",
         type=int,
-        default=10000,
-        help="MSD 生产采样步数（1 fs/步）",
+        default=50000,
+        help="MSD 生产采样步数（1 fs/步，默认 50 ps）",
     )
     parser.add_argument(
         "--msd-species",
@@ -2107,7 +1996,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--msd-equil-steps",
         type=int,
-        default=1000,
+        default=2000,
         help="MSD 平衡步数",
     )
     parser.add_argument(
@@ -2536,16 +2425,28 @@ def apply_property_config(
             str(gas).upper(): float(value)
             for gas, value in dict(conditions["gas_pressures"]).items()
         }
-    if "gas_energy_source" in conditions:
-        args.gas_stability_energy_source = str(conditions["gas_energy_source"])
-    if "elastic_mlip" in conditions:
-        args.elastic_mlip = str(conditions["elastic_mlip"])
+    retired = [
+        key for key in ("gas_energy_source", "thermo_energy_source", "plots")
+        if key in conditions
+    ]
+    if retired:
+        print(
+            f"[property-config] 忽略已移除的条件 {retired}："
+            "目标相能量统一由性质 MLIP 重算，图表默认生成"
+        )
+    mlips = {
+        str(conditions[key])
+        for key in ("property_mlip", "elastic_mlip", "msd_mlip")
+        if key in conditions
+    }
+    if len(mlips) > 1:
+        parser.error(f"所有性质共用一个 MLIP，conditions 中给出了多个: {sorted(mlips)}")
+    if mlips:
+        args.property_mlip = mlips.pop()
+    if "property_no_relax" in conditions:
+        args.property_no_relax = bool(conditions["property_no_relax"])
     if "elastic_strain" in conditions:
         args.elastic_strain = float(conditions["elastic_strain"])
-    if "elastic_no_relax" in conditions:
-        args.elastic_no_relax = bool(conditions["elastic_no_relax"])
-    if "msd_mlip" in conditions:
-        args.msd_mlip = str(conditions["msd_mlip"])
     if "msd_temperature" in conditions:
         args.msd_temperature = float(conditions["msd_temperature"])
     if "msd_steps" in conditions:
@@ -2564,12 +2465,6 @@ def apply_property_config(
         args.msd_charge = float(conditions["msd_charge"])
     if "msd_carrier_fraction" in conditions:
         args.msd_carrier_fraction = float(conditions["msd_carrier_fraction"])
-    if "thermo_energy_source" in conditions:
-        args.thermo_energy_source = str(conditions["thermo_energy_source"])
-    if "plots" in conditions:
-        value = bool(conditions["plots"])
-        args.elastic_plots = value
-        args.msd_plots = value
 
     if args.properties_only and not (
         args.gas_stability or args.elastic or args.msd or args.ec_window
@@ -2596,49 +2491,27 @@ def _selected_property_names(args: argparse.Namespace) -> List[str]:
 def _property_arguments(
     property_name: str, args: argparse.Namespace
 ) -> List[str]:
+    command = [
+        "--mlip", str(args.property_mlip),
+        "--device", str(args.device),
+    ]
+    if args.property_no_relax:
+        command.append("--no-relax")
     if property_name == "gas_stability":
-        command = [
-            "--energy-source",
-            str(getattr(args, "gas_stability_energy_source", "auto")),
-            "--temperature", str(args.gas_stability_temperature),
-        ]
+        command += ["--temperature", str(args.gas_stability_temperature)]
         for gas, value in sorted(
             (getattr(args, "gas_stability_pressures", None) or {}).items()
         ):
             command += ["--pressure", f"{gas}={value}"]
-        if args.gas_stability_plots:
-            command.append("--plots")
         return command
     if property_name == "ec_window":
-        command = [
-            "--energy-source",
-            str(args.ec_window_energy_source),
-            "--tolerance", str(args.ec_window_tolerance),
-        ]
-        if args.ec_window_plots:
-            command.append("--plots")
-        return command
+        return command + ["--tolerance", str(args.ec_window_tolerance)]
     if property_name == "thermo_stability":
-        return [
-            "--energy-source",
-            str(args.thermo_energy_source),
-            "--tolerance", str(args.thermo_tolerance),
-        ]
+        return command + ["--tolerance", str(args.thermo_tolerance)]
     if property_name == "elastic":
-        command = [
-            "--mlip", str(args.elastic_mlip or "chgnet"),
-            "--device", str(args.device),
-            "--strain", str(args.elastic_strain),
-        ]
-        if args.elastic_no_relax:
-            command.append("--no-relax")
-        if args.elastic_plots:
-            command.append("--plots")
-        return command
+        return command + ["--strain", str(args.elastic_strain)]
     if property_name == "msd":
-        command = [
-            "--mlip", str(args.msd_mlip or "chgnet"),
-            "--device", str(args.device),
+        command += [
             "--temperature", str(args.msd_temperature),
             "--steps", str(args.msd_steps),
             "--equil-steps", str(args.msd_equil_steps),
@@ -2650,8 +2523,6 @@ def _property_arguments(
         ]
         if args.msd_species:
             command += ["--species", *[str(item) for item in args.msd_species]]
-        if args.msd_plots:
-            command.append("--plots")
         return command
     raise ValueError(f"unknown property: {property_name}")
 
@@ -2662,10 +2533,8 @@ def _new_property_job(
     property_name: str,
     structure: Path,
     args: argparse.Namespace,
-    explicit_structure: bool = False,
 ) -> Tuple[PropertyJob, bool]:
-    property_root = root / "property"
-    output_dir = property_root / formula_dirname(formula) / property_name
+    output_dir = root / "property" / formula_dirname(formula) / property_name
     requested_gases = (
         list(args.gas_stability_gases)
         if property_name == "gas_stability"
@@ -2678,40 +2547,105 @@ def _new_property_job(
         output_dir=output_dir,
         arguments=_property_arguments(property_name, args),
         requested_gases=requested_gases,
-        explicit_structure=explicit_structure,
     )
-    job.previous_status = read_property_json(job.status_path)
-    if args.resume and job_is_done(job):
-        return job, True
-    if property_name == "gas_stability" and args.resume:
-        previous = job.previous_status
-        matching = (
-            previous.get("structure_fingerprint") == job.structure_fingerprint
-            and previous.get("config_fingerprint") == job.config_fingerprint
-        )
-        if matching:
-            run_gases = []
-            for gas in requested_gases:
-                valid, _error, _details = validate_property_result(
-                    property_name, output_dir, [gas]
-                )
-                old_state = (previous.get("gases") or {}).get(gas) or {}
-                if not valid or old_state.get("status") != "done":
-                    run_gases.append(gas)
-            job.run_gases = run_gases
-            if not run_gases:
-                valid, _error, details = validate_property_result(
-                    property_name, output_dir, requested_gases
-                )
-                if valid:
-                    write_job_status(
-                        job,
-                        "done",
-                        return_code=0,
-                        gases=details.get("gases"),
-                    )
-                    return job, True
-    return job, False
+    return job, bool(args.resume and job_is_done(job))
+
+
+RESULT_LOG_TAIL_LINES = 200
+GENERATION_DONE = {"done", "base_done", "done_resumed", "property_ready"}
+
+
+def _relative(path: Path, root: Path) -> str:
+    try:
+        return str(Path(path).resolve().relative_to(Path(root).resolve()))
+    except ValueError:
+        return str(path)
+
+
+def _log_tail(path: Path, lines: int = RESULT_LOG_TAIL_LINES) -> str:
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(text[-lines:])
+
+
+def build_run_result(
+    root: Path, tasks: Sequence[Task], log_path: Path, raw_dir: Path
+) -> Dict:
+    """Collect per-target structure + property results into one backend-facing dict.
+
+    Paths are relative to ``root``; failed targets carry no structure fields.
+    """
+    root = Path(root)
+    property_names = _selected_property_names_from_disk(root)
+    entries = []
+    for task in tasks:
+        out_dir = Path(task.output_dir or task_output_dir(task))
+        cif = out_dir / "best_structure.cif"
+        summary = read_property_json(out_dir / "summary.json")
+        ok = task.status in GENERATION_DONE and cif.is_file()
+        raw_log = raw_dir / f"{task.task_id}_task.log"
+        entry: Dict = {
+            "target_formula": task.formula,
+            "base_formula": summary.get("base_formula") or task.label,
+            "status": "ok" if ok else "error",
+            "error": "" if ok else (task.error or task.status),
+            "log": _relative(raw_log, root) if raw_log.is_file() else None,
+        }
+        if ok:
+            entry.update(
+                {
+                    "best_structure_cif": _relative(cif, root),
+                    "energy_eV": summary.get("best_energy_ev"),
+                    "converged": summary.get("best_converged"),
+                    "num_atoms": summary.get("num_atoms"),
+                }
+            )
+        properties = {}
+        for name in property_names:
+            prop_dir = root / "property" / formula_dirname(task.formula) / name
+            status = read_property_json(prop_dir / "status.json")
+            if not status:
+                continue
+            payload = read_property_json(prop_dir / f"{name}.json")
+            properties[name] = {
+                "status": "ok" if status.get("status") == "done" else "error",
+                "error": status.get("error") or payload.get("error") or "",
+                "result_json": _relative(prop_dir / f"{name}.json", root),
+                "log": _relative(prop_dir / "run.log", root),
+                "result": payload.get("result") if status.get("status") == "done" else None,
+            }
+        if properties:
+            entry["properties"] = properties
+        entries.append(entry)
+
+    failed = any(
+        e["status"] != "ok"
+        or any(p["status"] != "ok" for p in (e.get("properties") or {}).values())
+        for e in entries
+    )
+    return {
+        "status": "error" if failed else "ok",
+        "result": {
+            "output_root": str(root.resolve()),
+            "run_log": _relative(log_path, root),
+            "run_log_tail": _log_tail(log_path),
+            "tasks": entries,
+        },
+    }
+
+
+def _selected_property_names_from_disk(root: Path) -> List[str]:
+    order = ("gas_stability", "ec_window", "thermo_stability", "elastic", "msd")
+    present = {path.parent.name for path in (Path(root) / "property").glob("*/*/status.json")}
+    return [name for name in order if name in present]
+
+
+def write_run_result(root: Path, tasks: Sequence[Task], log_path: Path, raw_dir: Path) -> Dict:
+    payload = build_run_result(root, tasks, log_path, raw_dir)
+    write_property_json_atomic(Path(root) / "result.json", payload)
+    return payload
 
 
 def _record_blocked_property(job: PropertyJob, message: str) -> None:
@@ -2736,8 +2670,7 @@ def run_property_tasks(
             for property_name in target_properties:
                 stats["total"] += 1
                 job, skipped = _new_property_job(
-                    root, task.formula, property_name, structure, args,
-                    explicit_structure=bool(task.structure),
+                    root, task.formula, property_name, structure, args
                 )
                 if structure.is_file() and task.status in {
                     "done", "base_done", "done_resumed", "property_ready"
@@ -2761,18 +2694,8 @@ def run_property_tasks(
             continue
         logger.log(f"[property] {property_name}: scheduling {len(group)} job(s)")
         for job in group:
-            if property_name == "gas_stability":
-                previous_result = read_property_json(job.result_path)
-                if previous_result:
-                    write_property_json_atomic(
-                        job.output_dir / ".previous_gas_stability.json", previous_result
-                    )
             write_job_status(job, "pending")
-        mlip = (
-            str(args.elastic_mlip or "chgnet") if property_name == "elastic"
-            else str(args.msd_mlip or "chgnet") if property_name == "msd"
-            else None
-        )
+        mlip = str(args.property_mlip)
         plan = {
             "property": property_name,
             "mlip": mlip,
@@ -2892,18 +2815,7 @@ def run_property_only_tasks(
                 if mp is not None:
                     structure_path = Path(mp["structure"])
                     source = "mp"
-                    summary = dict(mp.get("summary") or {})
-                    summary["mp_id"] = mp.get("mp_id")
-                    summary["mlip"] = "mp"
-                    try:
-                        structure = parse_property_structure(structure_path)
-                        natoms = len(structure)
-                        per_atom = float(mp["energy_per_atom"])
-                        summary["best_energy_per_atom_ev"] = per_atom
-                        summary["best_energy_ev"] = per_atom * natoms
-                        summary["num_atoms"] = natoms
-                    except Exception:
-                        pass
+                    summary = {"mp_id": mp.get("mp_id")}
 
         if structure_path is None:
             task.status = "failed"
@@ -2997,6 +2909,8 @@ def main() -> int:
 
     output_root = Path(args.output_root).expanduser().resolve()
     OUTPUT_ROOT = output_root
+    # A stale result.json would look like a finished run if this one crashes.
+    (OUTPUT_ROOT / "result.json").unlink(missing_ok=True)
 
     tasks = collect_tasks(csv_path, args, use_profile_tasks=not csv_given)
     using_profile_tasks = not csv_given and PROFILE_TASKS is not None
@@ -3160,8 +3074,15 @@ def main() -> int:
         logger.log(f"[property] 调度失败: {type(exc).__name__}: {exc}")
         logger.log(traceback.format_exc())
 
+    logger.log(f"result: {OUTPUT_ROOT / 'result.json'}")
     logger.close()
-    return 0 if failed == 0 and property_stats["failed"] == 0 else 1
+    try:
+        payload = write_run_result(OUTPUT_ROOT, tasks, log_path, logger.raw_dir)
+    except Exception as exc:
+        print(f"[result] 写 result.json 失败: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    # Exit code mirrors result.json so the backend sees one consistent verdict.
+    return 0 if payload["status"] == "ok" else 1
 
 
 if __name__ == "__main__":

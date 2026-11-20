@@ -96,17 +96,24 @@ main/
 ├─ mlip_env.py                # 按 MLIP 切换 Python 解释器
 ├─ basestru/                  # 本地 base CIF
 └─ property_calculation/
-   ├─ run_property.py         # 单材料/单 CIF 性质调度器
-   ├─ property_jobs.py        # 逐性质任务、指纹、状态和汇总
-   ├─ property_worker.py      # 按性质整批执行，复用 calculator/MP 资源
-   ├─ gas_stability.py        # O2/CO2/H2O 热力学稳定性算法
-   ├─ gas_stability_from_output.py
-   ├─ thermo_stability_from_output.py   # 形成能 + 凸包相稳定性
-   ├─ elastic_from_output.py  # C_ij / B / G / E / ν
-   ├─ msd_from_output.py      # MSD / D / 离子电导率
-   ├─ ec_window_from_output.py
-   └─ ec_window_general_v10.py
+   ├─ property_common.py      # 共用：读 CIF(去氧化态) → MLIP 弛豫+能量 → 规范 JSON
+   ├─ ec_window.py            # 电化学窗口
+   ├─ gas_stability.py        # O2/CO2/H2O 反应路径与反应能
+   ├─ thermo_stability.py     # 形成能 + 凸包相稳定性
+   ├─ elastic.py              # C_ij / B / G / E / ν
+   ├─ msd.py                  # MSD / D / 离子电导率
+   ├─ run_property.py         # 单材料入口：确定一个 CIF 后算所选性质
+   ├─ property_jobs.py        # 批处理：逐性质任务、指纹、状态和汇总
+   └─ property_worker.py      # 批处理：按性质整批执行，复用 calculator
 ```
+
+每个性质脚本的输入都只有一个 CIF，可单独运行：
+
+```bash
+.venv/bin/python main/property_calculation/elastic.py --structure my.cif [--mlip chgnet] [--output-dir out/]
+```
+
+统一流程：读 CIF 并去掉氧化态 → 用所选 MLIP（默认 CHGNet）弛豫晶胞和原子 → 计算 MLIP 能量 → 计算性质。目标相能量总是由性质 MLIP 重新计算，不读取结构生成阶段的能量。
 
 其它目录：
 
@@ -221,7 +228,7 @@ profile 不包含 `properties`（或 `properties_only: false` 且 `properties` �
     },
     "conditions": {
       "gas_temperature": 300,
-      "elastic_mlip": "chgnet"
+      "property_mlip": "chgnet"
     }
   }
 }
@@ -314,10 +321,9 @@ base CIF 的解析顺序为：任务显式 `base_structure` → `main/basestru/`
       "gas_temperature": 300,
       "gas_pressures": {"O2": 0.21, "CO2": 0.0004, "H2O": 0.03},
       "msd_temperature": 600,
-      "msd_steps": 10000,
+      "msd_steps": 50000,
       "msd_ensemble": "nvt",
-      "elastic_mlip": "chgnet",
-      "msd_mlip": "chgnet"
+      "property_mlip": "chgnet"
     }
   },
   "properties_only": false
@@ -394,30 +400,20 @@ base 或其他已有 CIF 的单独性质计算：
 
 ```bash
 .venv/bin/python main/property_calculation/run_property.py \
-  --structure my.cif --property gas \
-  -- --gases O2 CO2 --temperature 300
+  --structure my.cif --properties o2 co2 --gas-temperature 300
 ```
 
-按 CIF 算 MSD：
+按 CIF 算 MSD（单性质时 `--` 之后的参数原样传给该性质脚本）：
 
 ```bash
 .venv/bin/python main/property_calculation/run_property.py \
-  --structure my.cif --property msd \
-  -- --temperature 600 --steps 20000 --ensemble nvt
+  --structure my.cif --properties msd \
+  -- --temperature 700 --steps 100000 --supercell 2 2 2
 ```
 
-按 JSON：
+MSD 默认采样 50 ps、平衡 2 ps，并自动扩胞到每边 ≥ 10 Å（`--supercell` 可覆盖）。σ 是 MD 温度下的值，不是室温值。CPU 上单个材料可能需要十几小时，建议用 GPU（`--device cuda`）。
 
-```bash
-.venv/bin/python main/property_calculation/run_property.py \
-  --config property_request.json
-```
-
-性质计算默认 MLIP：
-
-- 弹性 / MSD：**CHGNet**
-- 气相 / EC / 形成能：目标相 MLP 兜底用 **CHGNet**
-- 结构生成：默认 **MatterSim**
+MLIP：所有性质共用一个，默认 **CHGNet**（`--mlip mace` 等切换）；结构生成默认 **MatterSim**，两者独立。
 
 ---
 
@@ -452,7 +448,51 @@ base 或其他已有 CIF 的单独性质计算：
 - `progress.csv`：结构生成/结构准备的任务级状态和统计
 - `property/property_progress.csv`：从 `property/` 下全部 `status.json` 重建的逐性质进度；使用 `--only` 或 `--limit` 时也不会丢掉其他历史记录
 - `property/property_summary.csv`、`.json`：仅汇总有效成功结果的科学数据及各性质状态
+- `result.json`：**后端读取入口**，见下节
 - 不再生成 `results.json`、`screening.csv`、`wyckoff_report.json`、`summary.log`
+
+### 5.0 后端接口：result.json
+
+`batch_generate.py` 结束时在 `<output_root>/result.json` 写出本次运行的全部关键结果；进程退出码与其 `status` 一致（`ok` → 0，`error` → 1）。路径均相对 `output_root`。
+
+```json
+{
+  "status": "ok | error",
+  "result": {
+    "output_root": "/abs/path/output/xxx",
+    "run_log": "run.log",
+    "run_log_tail": "run.log 最后 200 行",
+    "tasks": [
+      {
+        "target_formula": "Li5.7PS4.7Cl1.3",
+        "base_formula": "Li6PS5Cl",
+        "status": "ok",
+        "error": "",
+        "log": "run_raw/Li5.7PS4.7Cl1.3_task.log",
+        "best_structure_cif": "Li5.7PS4.7Cl1.3/best_structure.cif",
+        "energy_eV": -557.98,
+        "converged": true,
+        "num_atoms": 127,
+        "properties": {
+          "elastic": {
+            "status": "ok", "error": "",
+            "result_json": "property/Li5.7PS4.7Cl1.3/elastic/elastic.json",
+            "log": "property/Li5.7PS4.7Cl1.3/elastic/run.log",
+            "result": {"...": "与 elastic.json 中 result 相同"}
+          }
+        }
+      },
+      {"target_formula": "Li3PS4", "base_formula": "XyZ9", "status": "error",
+       "error": "base/target 含不支持的元素 ...", "log": null}
+    ]
+  }
+}
+```
+
+- 失败目标没有 `best_structure_cif`、`energy_eV`、`converged`、`num_atoms`
+- 只算性质模式不做结构生成，`energy_eV`、`converged` 为 `null`
+- `energy_eV` 是结构生成 MLIP 的总能量；性质 MLIP 重算的能量在各性质 `result.energy_per_atom_eV`
+- 没选性质时没有 `properties` 字段
 
 ### 5.1 逐性质状态与日志
 
@@ -465,17 +505,36 @@ base 或其他已有 CIF 的单独性质计算：
 - `started_at`、`finished_at`、`return_code`、`error`
 - `result_file`、`run_log`
 
-性质目录中的 `run.log` 保存该性质的完整标准输出和错误输出，包括其子进程输出；顶层 `run.log` 只记录性质调度及完成/失败摘要。结果文件为：
+性质目录中的 `run.log` 保存该性质的完整标准输出和错误输出，包括其子进程输出；顶层 `run.log` 只记录性质调度及完成/失败摘要。结果文件与图表为：
 
-| 性质 | 子目录 | 结果文件 |
+| 性质 | 结果文件 | 图表 / 数据 |
 |---|---|---|
-| 气相稳定性 | `gas_stability` | `gas_stability.json` |
-| 热力学稳定性 | `thermo_stability` | `thermo_stability.json` |
-| 电化学窗口 | `ec_window` | `ec_window.json` |
-| 弹性 | `elastic` | `elastic.json` |
-| MSD | `msd` | `msd.json` |
+| 气相稳定性 | `gas_stability.json` | `gas_stability_<f>_reaction.png`（反应路径）、`gas_stability_<f>_energy.png`（反应能） |
+| 热力学稳定性 | `thermo_stability.json` | `thermo_stability_<f>_summary.png` |
+| 电化学窗口 | `ec_window.json` | `ec_window_<f>.png`、`ec_window_<f>.dat` |
+| 弹性 | `elastic.json` | `elastic_<f>_properties.png`（多晶性质）、`elastic_<f>_cij.png`（C_ij 矩阵） |
+| MSD | `msd.json` | `msd_<f>.png` |
 
-气相 `status.json` 的 `gases` 分别记录 O₂、CO₂、H₂O 的 `status/error`，科学值只在 `gas_stability.json`；只有全部请求气体成功，整体才是 `done`。EC 的 `no_window` 和 MSD 的非扩散结论是已完成的科学结果，不属于执行失败。只要本次请求的一项目标性质失败，批处理最终就返回非零，但保留其他成功结果。历史 `property/_bases` 文件不会被删除，但不会进入新汇总。
+所有结果 JSON 采用同一外层结构，供前端读取：
+
+```json
+{"status": "ok", "result": {
+  "property": "elastic", "formula": "Li3PS4",
+  "structure": {"input_file": "...", "relaxed_file": "relaxed.cif", "num_atoms": 32},
+  "calculator": {"mlip": "chgnet", "model": "default", "device": "cpu"},
+  "relax": {...}, "energy_per_atom_eV": -4.63,
+  "...性质数值...": "...",
+  "tables": {"<name>": {"columns": [...], "rows": [[...]]}},
+  "curve_data": {...},
+  "files": {"<name>": "相对本目录的文件名"}
+}}
+```
+
+失败时为 `{"status": "error", "property": "...", "error": "..."}`。`tables` 与图片中的表格内容相同，前端可直接渲染；EC 窗口和 MSD 的 `curve_data` 是绘图所用的曲线数据。
+
+气相每种气体给出 `reaction`（每 1 个目标化学式配平）和 `energies`：`per_mixture_atom`（eV/atom 与 kJ/mol）、`per_gas_molecule`、`per_formula_unit`、`per_cell`（CIF 中全部原子）。
+
+气相 `status.json` 的 `gases` 分别记录 O₂、CO₂、H₂O 的 `status/error`；只有全部请求气体成功，整体才是 `done`，否则下次 `--resume` 整体重算。EC 的 `no_window` 和 MSD 的非扩散结论是已完成的科学结果，不属于执行失败。只要本次请求的一项目标性质失败，批处理最终就返回非零，但保留其他成功结果。历史 `property/_bases` 文件不会被删除，但不会进入新汇总。
 
 ### 5.2 只补算失败或缺失性质
 
@@ -486,21 +545,14 @@ base 或其他已有 CIF 的单独性质计算：
   --profile generate_with_properties.json --resume
 ```
 
-`--resume` 同时控制结构任务和性质任务。性质只有在 `status=done`、结构与配置指纹均未变化且结果 JSON 完整有效时才跳过；失败、缺失、指纹变化或结果损坏都会重算。气相在指纹相同时尽量只补算失败/缺失气体，并合并已成功气体结果。改变温度、压力、模型等配置会使旧性质结果失效。
+`--resume` 同时控制结构任务和性质任务。性质只有在 `status=done`、结构与配置指纹均未变化且结果 JSON 完整有效时才跳过；失败、缺失、指纹变化或结果损坏都会重算。改变温度、压力、模型等配置会使旧性质结果失效。
 
 即使前次结构生成已成功，也可用原 profile 加 `--resume` 单独补性质；结构结果和性质状态分别判断。若需显式强制全部重算，则去掉 `--resume`。
 
-弹性与 MSD 按性质整批执行，同一批只初始化一次 calculator，不会为每个化学式重复加载模型。默认均使用 CHGNet，可分别设置：
+性质按类别整批执行，同一批只初始化一次 calculator。所有性质共用一个 MLIP，默认 CHGNet：
 
 ```json
-{
-  "properties": {
-    "conditions": {
-      "elastic_mlip": "mace",
-      "msd_mlip": "orb"
-    }
-  }
-}
+{"properties": {"conditions": {"property_mlip": "mace"}}}
 ```
 
-CLI 对应 `--elastic-mlip` 和 `--msd-mlip`。结构生成的 `--mlip` 不会覆盖这两个性质后端。
+CLI 对应 `--property-mlip`；`--property-no-relax` 跳过性质前的 MLIP 弛豫。结构生成的 `--mlip` 不影响性质 MLIP。旧配置中的 `elastic_mlip` / `msd_mlip` 仍可识别（二者须相同）；`gas_energy_source`、`thermo_energy_source`、`plots` 已移除并被忽略。
