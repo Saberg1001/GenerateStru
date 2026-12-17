@@ -21,9 +21,10 @@ batch_generate.py（本文件）
 主要流程
 --------
 1. 读取化学式清单；以目标化学式作为唯一追踪键，base 为必填的母体化学式。
-2. 为每个目标规划一个或多个单取代阶段：
+2. 为每个目标规划一个或多个组成操作阶段：
    parent -> intermediate -> ... -> target。
-   每个阶段都是一次合法的 host -> dopant 取代，Li 作为电荷补偿元素。
+   每个阶段执行一次 host -> dopant 取代、非 Li 空位或非 Li 间隙操作，
+   Li 作为独立电荷补偿通道按阶段目标组成增减。
    超胞每个目标只扩一次：体积倍数是所有阶段分母的最小公倍数。
    默认不再额外放大（--min-formula-units 0），只受 --max-supercell-atoms
    上限约束；通过 stage 1 的 --supercell-multiplier 应用。后续阶段用
@@ -90,9 +91,8 @@ profiles/default.json 是完整模板：输入 TSV、输出根目录、批量配
   best_structure.cif 按运行批次复制到 basestru/<run_tag>/<formula>.cif；
   不要求弛豫收敛，近似组成的结构不会进入 basestru。
   --no-collect-bases 可关闭。
-* 有些组成无法通过 host -> dopant + Li 补偿达到（例如部分复杂氧卤化物
-  exp_073-exp_076，或电荷不平衡的 exp_056）。这些任务会以 SKIPPED 和原因
-  报告，而不是被静默改变化学式。
+* 有些组成无法通过取代、空位、间隙与 Li 补偿达到，或需要非负 Li 以外的
+  中间组成；这些任务会以 SKIPPED 和原因报告，而不是被静默改变化学式。
 """
 
 from __future__ import annotations
@@ -138,11 +138,13 @@ except ImportError:  # imported as main.batch_generate
 
 try:
     from oxidation_states import (
+        CHARGE_TOLERANCE,
         find_neutral_valence_model,
         oxidation_candidates as _oxidation_candidates,
     )
 except ImportError:  # imported as main.batch_generate
     from main.oxidation_states import (
+        CHARGE_TOLERANCE,
         find_neutral_valence_model,
         oxidation_candidates as _oxidation_candidates,
     )
@@ -205,6 +207,7 @@ BATCH_ENGINE_FIELDS = (
     "stoichiometry_tolerance",
     "n_samples",
     "min_distance",
+    "interstitial_min_distances",
     "min_site_site_distance",
     "candidate_pool_size",
     "seed",
@@ -256,6 +259,8 @@ CATIONS = {
     "Al", "Fe", "In", "Y", "Zn", "Ca", "W",
 }
 ANIONS = {"S", "O", "Se", "Cl", "Br", "I", "F"}
+# Framework cations require a framework/interstitial strategy, not Li sites.
+FRAMEWORK_CATIONS = {"P", "As", "Sb", "Si", "Sn", "Ge", "Zr", "W"}
 
 FORMULA_TOKEN = re.compile(r"([A-Z][a-z]?)([0-9]*\.?[0-9]*)")
 SCREEN_RE = re.compile(
@@ -303,7 +308,7 @@ def parse_formula(formula: str) -> Dict[str, float]:
     return dict(counts)
 
 
-def format_formula(counts: Dict[str, float]) -> str:
+def format_formula(counts: Dict[str, float], digits: int = 8) -> str:
     parts: List[str] = []
     for element in sorted(counts, key=lambda item: (item != "Li", item)):
         amount = counts[element]
@@ -312,7 +317,7 @@ def format_formula(counts: Dict[str, float]) -> str:
         if abs(amount - round(amount)) < 1e-6:
             text = str(int(round(amount)))
         else:
-            text = f"{amount:.4f}".rstrip("0").rstrip(".")
+            text = f"{amount:.{digits}f}".rstrip("0").rstrip(".")
         parts.append(element if text == "1" else f"{element}{text}")
     return "".join(parts)
 
@@ -385,11 +390,29 @@ def same_site_class(
 class Stage:
     base_formula: str
     target_formula: str
-    host: str
-    dopant: str
-    amount: float
+    host: Optional[str] = None
+    dopant: Optional[str] = None
+    amount: float = 0.0
     stage_charge: float = 0.0
     base_only: bool = False
+    kind: str = "substitute"
+    element: Optional[str] = None
+    site_policy: str = "auto"
+    requested_target_formula: Optional[str] = None
+    def operation_label(self) -> str:
+        if self.base_only:
+            return "base-only"
+        if self.kind == "substitute":
+            return f"{self.host}->{self.dopant} {self.amount:g}"
+        return f"{self.kind}({self.element}) {self.amount:g}"
+
+    def __getitem__(self, index):
+        """Read-only compatibility with the historical five-item path tuple."""
+        values = (
+            self.host, self.dopant, self.amount,
+            self.target_formula, self.stage_charge,
+        )
+        return values[index]
 
 
 @dataclass
@@ -426,7 +449,7 @@ class Task:
                 details.append("base-only")
             else:
                 details.append(
-                    f"{stage.host}->{stage.dopant} {stage.amount:g}"
+                    f"{stage.operation_label()}"
                     f" ({stage.base_formula} -> {stage.target_formula})"
                 )
         return "; ".join(details)
@@ -436,83 +459,112 @@ def plan_path(
     parent_counts: Dict[str, float],
     target_counts: Dict[str, float],
     oxidation: Dict[str, int],
-    max_depth: int = 4,
-) -> Optional[List[Tuple[str, str, float, str, float]]]:
-    """Return [(host, dopant, amount, intermediate_formula, charge), ...].
+    max_depth: int = 6,
+) -> Optional[List[Stage]]:
+    """Plan substitutions and non-Li defects with monotonic residuals.
 
-    Try non-Li substitutions first and use Li sites only as a fallback.
+    Li is compensation, not a defect edge: after each non-Li operation its
+    amount is recalculated from the shared oxidation model. Intermediate
+    formulas are neutral; completion requires the final Li residual to vanish.
     """
+    tolerance = 1e-7
+    elements = set(parent_counts) | set(target_counts)
+    seen = set()
+
+    def state_key(state: Dict[str, float]):
+        return tuple(sorted((e, round(state.get(e, 0.0), 8)) for e in elements))
 
     def recurse(
         state: Dict[str, float],
         depth: int,
-        path: List[Tuple[str, str, float, str, float]],
-    ) -> Optional[List[Tuple[str, str, float, str, float]]]:
-        elements = set(state) | set(target_counts)
+        path: List[Stage],
+    ) -> Optional[List[Stage]]:
         if all(
-            abs(state.get(element, 0.0) - target_counts.get(element, 0.0)) < 1e-6
-            for element in elements
-            if element != "Li"
+            abs(state.get(e, 0.0) - target_counts.get(e, 0.0)) <= tolerance
+            for e in elements
+            if e != "Li"
         ):
-            return path
+            if abs(state.get("Li", 0.0) - target_counts.get("Li", 0.0)) <= 1e-3:
+                return path
+            return None
         if depth >= max_depth:
             return None
 
-        hosts = [
-            element
-            for element in elements
-            if state.get(element, 0.0) > target_counts.get(element, 0.0) + 1e-6
-        ]
-        dopants = [
-            element
-            for element in elements
-            if state.get(element, 0.0) < target_counts.get(element, 0.0) - 1e-6
-        ]
-
-        pairs: List[Tuple[float, str, str]] = []
+        hosts = sorted(
+            e for e in elements
+            if state.get(e, 0.0) > target_counts.get(e, 0.0) + tolerance
+        )
+        dopants = sorted(
+            e for e in elements
+            if state.get(e, 0.0) < target_counts.get(e, 0.0) - tolerance
+        )
+        moves = []
         for host in hosts:
             for dopant in dopants:
+                if "Li" in (host, dopant):
+                    other = dopant if host == "Li" else host
+                    if other in FRAMEWORK_CATIONS:
+                        continue
                 if not same_site_class(host, dopant, oxidation):
                     continue
                 amount = min(
-                    state.get(host, 0.0) - target_counts.get(host, 0.0),
+                    state[host] - target_counts.get(host, 0.0),
                     target_counts.get(dopant, 0.0) - state.get(dopant, 0.0),
                 )
-                if amount > 1e-6:
-                    pairs.append((amount, host, dopant))
-        # Prefer framework/anion substitutions; use Li sites only when needed.
-        pairs.sort(
-            key=lambda item: (
-                "Li" in (item[1], item[2]),
-                -item[0],
-                item[1],
-                item[2],
-            )
-        )
-
-        for amount, host, dopant in pairs:
-            next_state = dict(state)
-            next_state[host] = next_state.get(host, 0.0) - amount
-            next_state[dopant] = next_state.get(dopant, 0.0) + amount
-            next_li = charge_balanced_li(next_state, oxidation)
-            if next_li < -1e-6:
+                if amount > tolerance:
+                    moves.append((0, -amount, host, dopant, amount))
+        for host in hosts:
+            if host == "Li":
                 continue
-            next_state["Li"] = next_li
-            formula = format_formula(next_state)
-            result = recurse(
-                next_state,
-                depth + 1,
-                path
-                + [
-                    (
-                        host,
-                        dopant,
-                        amount,
-                        formula,
-                        charge(next_state, oxidation),
-                    )
-                ],
+            amount = state[host] - target_counts.get(host, 0.0)
+            moves.append((1, -amount, host, None, amount))
+        for dopant in dopants:
+            if dopant == "Li":
+                continue
+            amount = target_counts[dopant] - state.get(dopant, 0.0)
+            moves.append((2, -amount, None, dopant, amount))
+        # Existing sublattices are preferred over generic interstitials.
+        moves.sort(key=lambda item: (
+            0 if item[0] == 0 and "Li" not in (item[2], item[3]) else item[0] + 1,
+            item[1], item[2] or "", item[3] or "",
+        ))
+
+        for priority, _score, host, dopant, amount in moves:
+            kind = ("substitute", "vacancy", "interstitial")[priority]
+            element = host if kind == "vacancy" else dopant if kind == "interstitial" else None
+            next_state = dict(state)
+            if kind in {"substitute", "vacancy"}:
+                next_state[host] = next_state.get(host, 0.0) - amount
+            if kind in {"substitute", "interstitial"}:
+                next_state[dopant] = next_state.get(dopant, 0.0) + amount
+            next_li = charge_balanced_li(next_state, oxidation)
+            if next_li < -tolerance:
+                continue
+            next_state["Li"] = max(0.0, next_li)
+            key = state_key(next_state)
+            if key in seen:
+                continue
+            seen.add(key)
+            intermediate = format_formula(next_state)
+            policy = (
+                "anion-sublattice"
+                if element in ANIONS or host in ANIONS
+                else "host-sublattice"
             )
+            if kind == "interstitial":
+                policy = "geometry-void"
+            stage = Stage(
+                base_formula=format_formula(state),
+                target_formula=intermediate,
+                host=host if kind == "substitute" else None,
+                dopant=dopant if kind == "substitute" else None,
+                element=element,
+                kind=kind,
+                amount=amount,
+                stage_charge=charge(next_state, oxidation),
+                site_policy=policy,
+            )
+            result = recurse(next_state, depth + 1, path + [stage])
             if result is not None:
                 return result
         return None
@@ -570,10 +622,11 @@ def plan_supercell_multiplier(
     整数因子，使超胞至少含 min_formula_units 个 f.u.。
 
     默认允许近似：如果精确整数化需要超过 max_atoms，就退到预算允许的
-    最大倍数，由 generate_stru.py 做有理逼近并显式报告组成偏差。
+    最大倍数，并把每个中间阶段改成该胞中实际可达的整数组成。
+    原始目标保留在 requested_target_formula 中用于报告与偏差校验。
     只有 allow_approximation=False 时才直接规划失败。
 
-    返回 (M, 原子数, 错误信息)。M 为 None 表示预算内无法构造超胞。
+    返回 (M, 原子数, 错误信息)；近似路径同样返回实际采用的 M。
     """
     # 延迟导入：--list/--dry-run 只有存在本地 base 时才需要 pymatgen
     import generate_stru as engine
@@ -582,7 +635,27 @@ def plan_supercell_multiplier(
     structure = Structure.from_file(str(base_path))
     primitive = structure.get_primitive_structure()
     formula_units = engine.get_formula_units(primitive, stages[0].base_formula)
-    max_multiplier = max(1, max_atoms // max(len(primitive), 1))
+    base_total = sum(parse_formula(stages[0].base_formula).values())
+    max_atom_ratio = max(
+        sum(parse_formula(stage.target_formula).values()) / base_total
+        for stage in stages
+    )
+    atoms_per_base_cell = max(
+        len(primitive),
+        1,
+        math.ceil(len(primitive) * max_atom_ratio - 1e-9),
+    )
+    max_multiplier = max(1, max_atoms // atoms_per_base_cell)
+
+    def actual_atoms(volume_multiplier):
+        units = formula_units * volume_multiplier
+        counts = [len(primitive) * volume_multiplier]
+        for stage in stages:
+            counts.append(sum(
+                engine.round_count(amount * units, strict=False)
+                for amount in parse_formula(stage.target_formula).values()
+            ))
+        return max(counts)
 
     multiplier = 1
     approximate = False
@@ -603,7 +676,6 @@ def plan_supercell_multiplier(
                     "无法精确整数化；当前已禁用近似，请提高 "
                     "--max-supercell-atoms 或调整目标组成"
                 )
-            # 允许近似时：用预算允许的最大倍数，交给引擎逼近
             approximate = True
             multiplier = max_multiplier
             break
@@ -615,16 +687,31 @@ def plan_supercell_multiplier(
             factor = -(-min_formula_units // units)
             multiplier *= factor
 
-    atoms = len(primitive) * multiplier
+    # Rounding several element counts can cross the budget by a few atoms.
+    while approximate and multiplier > 1 and actual_atoms(multiplier) > max_atoms:
+        multiplier -= 1
+    atoms = actual_atoms(multiplier)
     if atoms > max_atoms:
         return None, atoms, (
             f"规划期拒绝：需要体积倍数 {multiplier}"
-            f"（≈{atoms} 原子），超过原子预算 {max_atoms}；"
+            f"（≈{atoms} 原子，包含操作前基胞），超过原子预算 {max_atoms}；"
             "请提高 --max-supercell-atoms"
         )
     if approximate:
-        # 不强制指定倍数，让引擎按 --max-supercell-atoms 自动选择并做有理逼近
-        return None, atoms, ""
+        # Downstream stages need the achieved rational composition, not the
+        # unrounded nominal formula. Preserve the requested target separately.
+        previous_formula = stages[0].base_formula
+        units = formula_units * multiplier
+        for stage in stages:
+            requested = stage.target_formula
+            achieved = {
+                element: engine.round_count(amount * units, strict=False) / units
+                for element, amount in parse_formula(requested).items()
+            }
+            stage.requested_target_formula = requested
+            stage.base_formula = previous_formula
+            stage.target_formula = format_formula(achieved, digits=12)
+            previous_formula = stage.target_formula
     return multiplier, atoms, ""
 
 
@@ -668,7 +755,7 @@ def plan_task(
         if oxidation is None:
             reasons.append(f"{parent}: 价态模型无法同时平衡 parent/target")
             continue
-        if abs(charge(target_counts, oxidation)) > 1e-4:
+        if abs(charge(target_counts, oxidation)) > CHARGE_TOLERANCE:
             reasons.append(f"{parent}: target 电荷不守恒")
             continue
 
@@ -713,31 +800,19 @@ def plan_task(
         path = plan_path(parent_counts, target_counts, oxidation)
         if not path:
             reasons.append(
-                f"{parent}: 找不到 host->dopant 取代路径"
-                "（只有元素增减而没有 1:1 取代时也不受支持）"
+                f"{parent}: 找不到 host->dopant 取代路径；也未找到 "
+                "substitute/vacancy/interstitial 路径"
+                "（非 Li 增删无法达到目标，或中间 Li 为负）"
             )
             continue
 
-        last_counts = parse_formula(path[-1][3])
+        last_counts = parse_formula(path[-1].target_formula)
         if abs(last_counts.get("Li", 0.0) - target_counts.get("Li", 0.0)) > 1e-3:
             reasons.append(f"{parent}: 最终 Li 与 target 不一致")
             continue
 
-        stages: List[Stage] = []
-        base_formula = parent
-        for index, (host, dopant, amount, intermediate, stage_charge) in enumerate(path):
-            stage_target = task.formula if index == len(path) - 1 else intermediate
-            stages.append(
-                Stage(
-                    base_formula=base_formula,
-                    target_formula=stage_target,
-                    host=host,
-                    dopant=dopant,
-                    amount=amount,
-                    stage_charge=stage_charge,
-                )
-            )
-            base_formula = stage_target
+        stages = path
+        stages[-1].target_formula = task.formula
 
         local = 2 if find_task_base_path(task, parent) is not None else 0
         score = (
@@ -1090,12 +1165,12 @@ def build_command(
         stage.base_formula,
         "--target-formula",
         stage.target_formula,
-        "--host",
-        stage.host,
-        "--dopant",
-        stage.dopant,
         "--compensating-element",
         "Li",
+        "--operation-kind",
+        stage.kind,
+        "--site-policy",
+        stage.site_policy,
         "--output",
         str(output_dir),
         "--n-candidates",
@@ -1115,6 +1190,15 @@ def build_command(
     ]
     if base_path is not None:
         command += ["--base-structure", str(base_path)]
+
+    if stage.kind == "substitute":
+        command += ["--host", stage.host, "--dopant", stage.dopant]
+    else:
+        command += ["--operation-element", stage.element]
+    if stage.requested_target_formula:
+        command += [
+            "--requested-target-formula", stage.requested_target_formula
+        ]
 
     model = getattr(args, "model", None)
     if model in (None, "default"):
@@ -1142,17 +1226,21 @@ def build_command(
     if not base_only and site_filter != "all":
         command += ["--host-site-filter", site_filter]
     if not base_only and stage.amount < 0.05:
-        command += ["--max-supercell-atoms", str(max(args.max_supercell_atoms, 1500))]
+        engine_max_atoms = max(args.max_supercell_atoms, 1500)
+    else:
+        engine_max_atoms = args.max_supercell_atoms
 
     if args.host_wyckoff:
         command += ["--host-wyckoff", str(args.host_wyckoff)]
     command += [
         "--host-framework-element", str(args.host_framework_element),
         "--host-framework-cutoff", str(args.host_framework_cutoff),
+        "--max-supercell-atoms", str(engine_max_atoms),
         "--substitution-sampler", str(args.substitution_sampler),
         "--stoichiometry-tolerance", str(args.stoichiometry_tolerance),
         "--n-samples", str(args.n_samples),
         "--min-distance", str(args.min_distance),
+        "--interstitial-min-distances", str(args.interstitial_min_distances),
         "--min-site-site-distance", str(args.min_site_site_distance),
         "--candidate-pool-size", str(args.candidate_pool_size),
         "--seed", str(args.seed),
@@ -1398,7 +1486,7 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
             )
             logger.log(
                 f"  stage {stage_index + 1}/{len(task.stages)}: "
-                f"{stage.host}->{stage.dopant} {stage.amount:g} "
+                f"{stage.operation_label()} "
                 f"base={stage.base_formula} -> target={stage.target_formula}"
             )
             logger.log(
@@ -1455,6 +1543,8 @@ def run_task(task: Task, args: argparse.Namespace, logger: RunLogger) -> None:
                     raw.flush()
                     parse_child_line(line, logger)
                 returncode = process.wait()
+                if process.stdout is not None:
+                    process.stdout.close()
             if returncode != 0:
                 raise RuntimeError(
                     f"task_worker.py 退出码 {returncode}，原始输出见 {raw_path}"

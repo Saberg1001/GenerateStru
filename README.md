@@ -6,7 +6,7 @@
 
 给定 base 材料和目标化学式，流程会：
 
-1. 在 base 结构上做元素取代/掺杂，生成候选结构
+1. 在 base 结构上做取代、空位或间隙操作，生成候选结构
 2. 用 MLIP 做单点能筛选和结构弛豫
 3. 输出最优结构、候选排名和目标级摘要
 4. 可选计算性质：
@@ -245,6 +245,36 @@ profile 不包含 `properties`（或 `properties_only: false` 且 `properties` �
   --profile profiles/LPSC-exp.jsonc \
   --property-config properties.json
 ```
+
+#### 组成操作类型
+
+批量入口会自动规划 `substitute`（默认）、`vacancy` 和 `interstitial` 阶段。
+空位和间隙只操作非补偿元素；Li 按阶段目标组成独立补偿，不再要求所有元素都满足
+1:1 取代。候选生成后会检查实际原子数，`candidates_meta.json` 记录操作类型、
+位点策略、插入位置，以及每个删除位置的元素。骨架阳离子不回退到 Li 位点。
+
+多阶段近似会为整条路径选择共同的预算内倍数，并把实际整数组成传给下一阶段。
+`summary.json` 的 `target_formula` 保留用户请求，`executed_target_formula` 记录实际执行
+组成，`requested_target_deviation` 记录相对原目标的偏差。原子预算同时约束操作前
+基胞和操作后结构，移除原子不能用来绕过预算。
+
+单阶段引擎也可以显式指定操作，例如：
+
+```bash
+.venv/bin/python main/generate_stru.py \
+  --base-formula Li2ZrCl6 --target-formula Li0ZrCl4 \
+  --operation-kind vacancy --operation-element Cl \
+  --base-structure base.cif --mlip none
+```
+
+间隙原子的默认距离阈值仍是 `min_distance`；可用
+`interstitial_min_distances: {"O": 1.0, "P": 1.4}` 按元素覆盖。这里给出的是
+几何阈值，不是适用于所有体系的化学默认值。
+
+对同时含 P/O 的 P 间隙阶段，`summary.json` 会输出 `po4_coordination` 和
+`coordination_validated`，检查 P 周围是否有四个 O（几何阈值 2.2 Å）。
+`geometry-void` 只产生组成与几何间距合格的候选，不证明 P/O 骨架合理；检查未通过时
+需要更换含目标骨架的基体或专门的位点策略。电荷校验容差与组成、整数化容差分开。
 
 ### 4.2 批量或单结构生成
 

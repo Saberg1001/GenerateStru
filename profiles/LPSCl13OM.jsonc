@@ -1,0 +1,20 @@
+{
+  "input": "formula/LSCl13OM.tsv",
+  "tasks": null,
+  "output_root": "output/LPSCl13OM",
+  "log": null,
+  "defaults": {
+    "n_candidates": 200,
+    "n_relax": 10,
+    "fmax": 0.05,
+    "relax_steps": 100,
+    "relax_cell": true,
+    "mlip": "mattersim",
+    "model": "default",
+    "device": "auto",
+    "substitution_sampler": "random",
+    "max_supercell_atoms": 2000,
+    "allow_stoichiometry_approximation": true
+  },
+  "properties_only": false
+}

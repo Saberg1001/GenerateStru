@@ -7,6 +7,10 @@ from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
 
+# Decimal formula inputs may carry a small rounding error. Keep this separate
+# from stoichiometry / integer-atom tolerances used by the generation engine.
+CHARGE_TOLERANCE = 1e-3
+
 # Project-preferred states come before pymatgen's broader candidate list.
 PREFERRED_OX = {
     "P": 5,
@@ -27,6 +31,7 @@ AMBIGUOUS_OX = {
     "Sb": (5, 3),
     "Sn": (4, 2),
     "Fe": (3, 2),
+    "Cu": (1, 2),
 }
 
 NOBLE_GASES = {"He", "Ne", "Ar", "Kr", "Xe", "Rn"}
@@ -94,7 +99,7 @@ def find_neutral_valence_model(
 
     oxidation = {element: states[0] for element, states in candidates.items()}
     if all(
-        abs(composition_charge(counts, oxidation)) < 1e-4
+        abs(composition_charge(counts, oxidation)) <= CHARGE_TOLERANCE
         for counts in compositions
     ):
         return oxidation
@@ -116,7 +121,7 @@ def find_neutral_valence_model(
         trial = dict(oxidation)
         trial.update(zip(chosen, values))
         if all(
-            abs(composition_charge(counts, trial)) < 1e-4
+            abs(composition_charge(counts, trial)) <= CHARGE_TOLERANCE
             for counts in compositions
         ):
             return trial

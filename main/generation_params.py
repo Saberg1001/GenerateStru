@@ -9,6 +9,7 @@ CLI 映射。generate_stru.py 从该模型构建 argparse 解析器，批处理�
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -45,6 +46,25 @@ class GenerationParams(BaseModel):
         min_length=1,
         max_length=120,
         description="目标材料化学式，例如 Li5.5PS4.5Cl1.5",
+    )
+    operation_kind: Literal["substitute", "vacancy", "interstitial"] = Field(
+        "substitute",
+        description="组成操作类型：取代 / 非补偿元素空位 / 非补偿元素间隙",
+    )
+    operation_element: Optional[str] = Field(
+        None,
+        description="vacancy / interstitial 操作的元素；不得为补偿元素",
+    )
+    site_policy: str = Field(
+        "auto",
+        description=(
+            "位点策略标识，例如 host-sublattice / anion-sublattice / "
+            "geometry-void；写入元数据并参与指纹"
+        ),
+    )
+    requested_target_formula: Optional[str] = Field(
+        None,
+        description="近似多阶段链中用户请求的原始目标；不改变实际整数化组成",
     )
     host_element: Optional[str] = Field(
         None,
@@ -130,6 +150,10 @@ class GenerationParams(BaseModel):
         description="允许的最大原子分数偏差",
     )
 
+    interstitial_min_distances: str = Field(
+        "{}",
+        description='按元素覆盖间隙距离阈值，JSON，例如 {"O":1.0,"P":1.4}',
+    )
     n_candidates: int = Field(
         200,
         ge=1,
@@ -236,7 +260,7 @@ class GenerationParams(BaseModel):
         description="筛选/弛豫设备",
     )
 
-    @field_validator("base_formula", "target_formula")
+    @field_validator("base_formula", "target_formula", "requested_target_formula")
     @classmethod
     def _validate_formula(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -266,7 +290,10 @@ class GenerationParams(BaseModel):
             )
         return value
 
-    @field_validator("host_element", "dopant_element", "compensating_element")
+    @field_validator(
+        "host_element", "dopant_element", "compensating_element",
+        "operation_element",
+    )
     @classmethod
     def _validate_element(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -299,6 +326,24 @@ class GenerationParams(BaseModel):
                 raise ValueError(f"未知元素: {token}") from exc
         return ",".join(tokens)
 
+    @field_validator("interstitial_min_distances")
+    @classmethod
+    def _validate_interstitial_distances(cls, value: str) -> str:
+        try:
+            values = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("interstitial_min_distances 必须是 JSON 对象") from exc
+        if not isinstance(values, dict):
+            raise ValueError("interstitial_min_distances 必须是 JSON 对象")
+        normalized = {}
+        for element, distance in values.items():
+            if not _ELEMENT_RE.fullmatch(str(element)):
+                raise ValueError(f"无效元素符号: {element}")
+            if not isinstance(distance, (int, float)) or distance <= 0:
+                raise ValueError("间隙距离阈值必须是正数")
+            normalized[str(element)] = float(distance)
+        return json.dumps(normalized, sort_keys=True)
+
     @field_validator("scaling")
     @classmethod
     def _validate_scaling(cls, value: str) -> str:
@@ -318,6 +363,15 @@ class GenerationParams(BaseModel):
 
     @model_validator(mode="after")
     def _validate_combination(self) -> "GenerationParams":
+        if self.operation_kind == "substitute":
+            if self.operation_element is not None:
+                raise ValueError("substitute 不使用 operation_element")
+        elif self.operation_element is None:
+            raise ValueError("vacancy / interstitial 必须指定 operation_element")
+        elif self.operation_element == self.compensating_element:
+            raise ValueError(
+                "operation_element 不得为补偿元素；Li 由补偿通道自动增删"
+            )
         if self.host_element and self.dopant_element:
             elements = {
                 self.host_element,

@@ -235,6 +235,7 @@ def plan_scaling_for_target(
     explicit=None,
     min_formula_units=0,
     forced_multiplier=None,
+    allow_approximation=True,
 ):
     """
     决定超胞矩阵（对应「策略 1：扩胞放大到最小公倍数」）。
@@ -269,25 +270,35 @@ def plan_scaling_for_target(
                 formula_units,
                 max(max_multiplier, forced),
             )
-            if minimal is None or not exact_min or forced % minimal != 0:
+            if minimal is None or (exact_min and forced % minimal != 0):
                 raise ValueError(
                     f"--supercell-multiplier={forced} 无法精确整数化目标 "
                     f"{target_formula}：至少需要 {minimal} 的整数倍"
                     f"（各元素分母 {denominators}）；"
                     "请改用更大的倍数，或去掉该参数走 auto"
                 )
+            if not exact_min and not allow_approximation:
+                raise ValueError(
+                    f"--supercell-multiplier={forced} 不能精确整数化 {target_formula}"
+                    "，且已禁用组成近似"
+                )
+            if not exact_min and forced > max_multiplier:
+                raise ValueError(
+                    f"近似超胞倍数 {forced} 超过原子预算允许的 {max_multiplier}"
+                )
             scaling = best_diagonal_scaling(structure, forced)
             return {
-                "mode": "forced",
+                "mode": "forced" if exact_min else "approximate",
                 "scaling": scaling,
                 "multiplier": forced,
                 "denominators": denominators,
-                "exact": True,
-                "budget_limited": False,
+                "exact": exact_min,
+                "budget_limited": not exact_min,
                 "note": (
-                    f"按替换路径指定的体积倍数 {forced}，"
+                    f"按整条操作路径指定的体积倍数 {forced}，"
                     f"矩阵 {'x'.join(str(v) for v in scaling)}"
                     f"（≈{len(structure) * forced} 原子）"
+                    + ("" if exact_min else "；按预算做有理逼近")
                 ),
             }
 
@@ -585,6 +596,22 @@ def enumerate_substitution_subsets(
     if math.comb(len(allowed), n_dopant) > limit:
         return None
     return [tuple(c) for c in itertools.combinations(allowed, n_dopant)]
+
+
+def candidate_composition_error(structure, expected_counts):
+    """Return a mismatch message before a defective candidate can be reused."""
+    if expected_counts is None:
+        return None
+    actual = structure.composition.get_el_amt_dict()
+    errors = []
+    for element in sorted(set(actual) | set(expected_counts)):
+        difference = actual.get(element, 0.0) - expected_counts.get(element, 0.0)
+        if abs(difference) > 1e-6:
+            errors.append(
+                f"{element}: expected {expected_counts.get(element, 0.0):g}, "
+                f"actual {actual.get(element, 0.0):g}"
+            )
+    return "; ".join(errors) if errors else None
 
 
 def candidate_geometry_key(structure, ndigits=4):
@@ -938,6 +965,105 @@ def print_symmetry_info(structure, label="structure"):
 # 化学计量和电荷补偿
 # ------------------------------------------------------------
 
+def calculate_defect_numbers(
+    base_structure,
+    base_formula,
+    target_formula,
+    operation_kind,
+    element,
+    compensating_element,
+    allow_approximation=False,
+    stoichiometry_tolerance=0.03,
+    multiplier=None,
+):
+    """Integer counts for one non-compensating vacancy/interstitial stage.
+
+    The operation changes only ``element``; Li is an independent compensation
+    channel determined by the stage's net target-base Li difference.
+    """
+    if operation_kind not in {"vacancy", "interstitial"}:
+        raise ValueError(f"不支持的缺陷操作: {operation_kind}")
+    if not element or element == compensating_element:
+        raise ValueError("vacancy/interstitial 的元素必须非空且不是补偿元素")
+
+    nfu = get_formula_units(base_structure, base_formula)
+    base = formula_dict(base_formula)
+    target = formula_dict(target_formula)
+    for other in sorted((set(base) | set(target)) - {element, compensating_element}):
+        if abs(target.get(other, 0.0) - base.get(other, 0.0)) > 1e-6:
+            raise ValueError(
+                f"{operation_kind} 只能改变 {element} 和补偿元素 "
+                f"{compensating_element}，但 {other} 从 "
+                f"{base.get(other, 0.0)} 变为 {target.get(other, 0.0)}"
+            )
+    delta = target.get(element, 0.0) - base.get(element, 0.0)
+    if (operation_kind == "vacancy" and delta >= -1e-9) or (
+        operation_kind == "interstitial" and delta <= 1e-9
+    ):
+        raise ValueError(f"{operation_kind} 的元素变化方向不正确: {delta}")
+
+    operation_count = round_count(
+        abs(delta) * nfu, strict=not allow_approximation
+    )
+    extra_comp_count = round_count(
+        (
+            target.get(compensating_element, 0.0)
+            - base.get(compensating_element, 0.0)
+        ) * nfu,
+        strict=not allow_approximation,
+    )
+    achieved_counts = {}
+    for other in sorted(set(base) | set(target)):
+        achieved = base.get(other, 0.0) * nfu
+        if other == element:
+            achieved += operation_count if operation_kind == "interstitial" else -operation_count
+        if other == compensating_element:
+            achieved += extra_comp_count
+        if achieved > 0:
+            achieved_counts[other] = achieved
+    deviation = composition_deviation(
+        base_formula, target_formula, achieved_counts, nfu
+    )
+    denominator = (
+        base.get(element, 0.0)
+        if operation_kind == "vacancy"
+        else target.get(element, 0.0)
+    )
+    requested_ratio = abs(delta) / denominator
+    actual_ratio = operation_count / (denominator * nfu)
+    operation_ratio = {
+        "requested": requested_ratio,
+        "actual": actual_ratio,
+        "deviation": actual_ratio - requested_ratio,
+        "deviation_percent": (actual_ratio - requested_ratio) * 100.0,
+    }
+    max_deviation = max(
+        deviation["max_deviation"], abs(operation_ratio["deviation"])
+    )
+    if max_deviation > stoichiometry_tolerance:
+        raise ValueError(
+            f"{operation_kind} 整数化偏差 {max_deviation * 100:.3f}% 超过容差 "
+            f"{stoichiometry_tolerance * 100:.2f}%；请提高超胞预算或显式放宽容差"
+        )
+    return {
+        "formula_units": nfu,
+        "operation_kind": operation_kind,
+        "operation_element": element,
+        "operation_count": operation_count,
+        "dopant_count": operation_count if operation_kind == "interstitial" else 0,
+        "host_remove_count": operation_count if operation_kind == "vacancy" else 0,
+        "extra_compensating_atoms": extra_comp_count,
+        "base_counts": base,
+        "target_counts": target,
+        "achieved_counts": achieved_counts,
+        "deviation": deviation,
+        "operation_ratio": operation_ratio,
+        "max_deviation": max_deviation,
+        "max_deviation_percent": max_deviation * 100.0,
+        "approx_volume_multiplier": multiplier,
+    }
+
+
 def calculate_doping_numbers(
     base_structure,
     base_formula,
@@ -950,7 +1076,21 @@ def calculate_doping_numbers(
     multiplier=None,
     max_supercell_atoms=None,
     budget_limited=False,
+    operation_kind="substitute",
+    operation_element=None,
 ):
+    if operation_kind != "substitute":
+        return calculate_defect_numbers(
+            base_structure=base_structure,
+            base_formula=base_formula,
+            target_formula=target_formula,
+            operation_kind=operation_kind,
+            element=operation_element,
+            compensating_element=compensating_element,
+            allow_approximation=allow_approximation,
+            stoichiometry_tolerance=stoichiometry_tolerance,
+            multiplier=multiplier,
+        )
     """
     根据基础化学式和目标化学式计算：
 
@@ -1137,6 +1277,12 @@ def calculate_doping_numbers(
 # 几何间隙位点搜索
 # ------------------------------------------------------------
 
+def interstitial_distance_for(args, element):
+    """Use element-specific void cutoffs while preserving the Li default."""
+    values = json.loads(getattr(args, "interstitial_min_distances", "{}"))
+    return float(values.get(element, args.min_distance))
+
+
 def generate_random_interstitial_candidates(
     structure,
     n_samples=30000,
@@ -1239,6 +1385,7 @@ def select_interstitial_sites(
     pool_size=200,
     seed=1234,
     distance_matrix=None,
+    excluded_frac_coords=None,
 ):
     """
     从候选位点中选择多个互相不太接近的插入点。
@@ -1259,6 +1406,19 @@ def select_interstitial_sites(
         return []
 
     pool = list(candidates[:pool_size] if pool_size else candidates)
+    if pool and excluded_frac_coords is not None and len(excluded_frac_coords):
+        pool_frac = np.asarray([item["frac_coords"] for item in pool])
+        cross_distances = structure.lattice.get_all_distances(
+            pool_frac, np.asarray(excluded_frac_coords)
+        ).min(axis=1)
+        keep = np.flatnonzero(cross_distances >= min_site_site_distance)
+        original_pool_size = len(pool)
+        pool = [pool[index] for index in keep]
+        if distance_matrix is not None:
+            if distance_matrix.shape == (original_pool_size, original_pool_size):
+                distance_matrix = distance_matrix[np.ix_(keep, keep)]
+            else:
+                distance_matrix = None
     if len(pool) < n_sites:
         raise RuntimeError(
             f"候选池只有 {len(pool)} 个位点，少于需要的 {n_sites} 个"
@@ -1449,7 +1609,8 @@ def remove_sites_by_index(structure, indices):
 
 
 def choose_removal_sites(
-    structure, element, n_removals, seed=1234, excluded_indices=None
+    structure, element, n_removals, seed=1234, excluded_indices=None,
+    allowed_indices=None,
 ):
     """
     选择要移除的 element 原子（贪心让被移除的位点尽量分散）。
@@ -1461,9 +1622,12 @@ def choose_removal_sites(
         return []
 
     excluded = set(excluded_indices or [])
+    allowed = set(allowed_indices) if allowed_indices is not None else None
     indices = [
         i for i, site in enumerate(structure.sites)
-        if str(site.specie) == element and i not in excluded
+        if str(site.specie) == element
+        and i not in excluded
+        and (allowed is None or i in allowed)
     ]
     if len(indices) < n_removals:
         raise ValueError(
@@ -1602,8 +1766,31 @@ def add_interstitial_atoms(structure, element, selected_sites):
             coords=item["frac_coords"],
             coords_are_cartesian=False,
         )
-
     return structure
+
+
+def p_o_coordination_report(structure, cutoff=2.2):
+    """Report P-O coordination without treating geometric generation as proof."""
+    phosphorus = [i for i, site in enumerate(structure) if str(site.specie) == "P"]
+    oxygen = [i for i, site in enumerate(structure) if str(site.specie) == "O"]
+    sites = []
+    for index in phosphorus:
+        distances = sorted(
+            float(structure.get_distance(index, other)) for other in oxygen
+        )
+        neighbors = sum(distance <= cutoff for distance in distances)
+        sites.append({
+            "p_index": index,
+            "o_neighbors_within_cutoff": neighbors,
+            "nearest_o_distances": distances[:4],
+            "has_four_o": neighbors == 4,
+        })
+    return {
+        "checked": True,
+        "cutoff_angstrom": cutoff,
+        "passed": bool(sites) and all(site["has_four_o"] for site in sites),
+        "sites": sites,
+    }
 
 
 # ------------------------------------------------------------
@@ -1720,6 +1907,23 @@ def run_fingerprint(args, scaling, numbers, base_identity=""):
         "base_identity": str(base_identity),
         "candidate_format_version": CANDIDATE_FORMAT_VERSION,
     }
+    requested_target = getattr(args, "requested_target_formula", None)
+    if requested_target:
+        payload["requested_target_formula"] = requested_target
+    if getattr(args, "operation_kind", "substitute") != "substitute":
+        payload.update(
+            operation_kind=args.operation_kind,
+            operation_element=args.operation_element,
+            n_vacancy=numbers.get("operation_count", 0)
+            if args.operation_kind == "vacancy" else 0,
+            n_insert=numbers.get("operation_count", 0)
+            if args.operation_kind == "interstitial" else 0,
+        )
+    if getattr(args, "site_policy", "auto") != "auto":
+        payload["site_policy"] = args.site_policy
+    distance_overrides = getattr(args, "interstitial_min_distances", "{}")
+    if distance_overrides != "{}":
+        payload["interstitial_min_distances"] = distance_overrides
     # 位点筛选只在启用时进入指纹：这样默认（all）运行的指纹保持不变，
     # 已有的候选不会被无谓地作废（0.01 级金属目标的 1240 原子胞重生成很贵）。
     if args.host_site_filter != "all":
@@ -1776,6 +1980,11 @@ def generate_candidates(
     pool_distance_matrix=None,
     host_substitution_indices=None,
     priority_substitution_indices=None,
+    n_vacancy=0,
+    n_insert=0,
+    insertion_pool=None,
+    insertion_pool_distance_matrix=None,
+    expected_counts=None,
 ):
     """
     生成 n_candidates 个掺杂候选结构并落盘。
@@ -1798,6 +2007,11 @@ def generate_candidates(
     --n-candidates（会打印提示）。
     """
     candidate_dir = Path(candidate_dir)
+    if expected_counts is not None and sum(expected_counts.values()) > args.max_supercell_atoms:
+        raise ValueError(
+            f"操作后目标需要 {sum(expected_counts.values()):g} 个原子，"
+            f"超过预算 {args.max_supercell_atoms}"
+        )
     candidate_dir.mkdir(parents=True, exist_ok=True)
     meta_file = candidate_dir / "candidates_meta.json"
 
@@ -1834,7 +2048,7 @@ def generate_candidates(
     # 纯取代时先看能否枚举全部位点组合：能枚举就只生成「所有可能构型」，
     # 找齐即停，不会为了凑够 --n-candidates 一直重试重复组合。
     enumerated_subsets = None
-    if n_extra == 0 and n_dopant > 0:
+    if n_extra == 0 and n_dopant > 0 and not n_vacancy and not n_insert:
         allowed = host_substitution_indices
         if allowed is None:
             allowed = [
@@ -1879,6 +2093,9 @@ def generate_candidates(
             print(f"[Candidates] 读取 {file_name} 失败，重新生成: {exc}")
             pending_slots.append(candidate_id)
             continue
+        mismatch = candidate_composition_error(structure, expected_counts)
+        if mismatch:
+            raise ValueError(f"候选 {file_name} 组成不一致: {mismatch}")
 
         seen_keys.add(candidate_geometry_key(structure))
         records.append(
@@ -1888,7 +2105,17 @@ def generate_candidates(
                 "structure": structure,
                 "substitution_indices": item["substitution_indices"],
                 "interstitial_sites": item["interstitial_sites"],
+                "operation_interstitial_sites": item.get(
+                    "operation_interstitial_sites", []
+                ),
                 "removed_indices": item.get("removed_indices", []),
+                "removed_sites": item.get("removed_sites", [
+                    {"index": index, "element": str(supercell[index].specie)}
+                    for index in item.get("removed_indices", [])
+                ]),
+                "operation_kind": item.get("operation_kind", "substitute"),
+                "operation_element": item.get("operation_element"),
+                "site_policy": item.get("site_policy", "auto"),
             }
         )
         reused += 1
@@ -1918,6 +2145,7 @@ def generate_candidates(
                         enumerated_subsets[candidate_id]
                     )
                     selected_interstitials = []
+                    selected_operation_interstitials = []
                     removed_indices = []
                 else:
                     substitution_indices = choose_substitution_sites(
@@ -1928,7 +2156,19 @@ def generate_candidates(
                         allowed_indices=host_substitution_indices,
                         sampler=args.substitution_sampler,
                         priority_indices=priority_substitution_indices,
-                    )
+                    ) if n_dopant else []
+                    if n_insert:
+                        selected_operation_interstitials = select_interstitial_sites(
+                            structure=supercell,
+                            candidates=insertion_pool or [],
+                            n_sites=n_insert,
+                            min_site_site_distance=args.min_site_site_distance,
+                            pool_size=args.candidate_pool_size,
+                            seed=seed,
+                            distance_matrix=insertion_pool_distance_matrix,
+                        )
+                    else:
+                        selected_operation_interstitials = []
                     if n_extra > 0:
                         selected_interstitials = select_interstitial_sites(
                             structure=supercell,
@@ -1938,16 +2178,29 @@ def generate_candidates(
                             pool_size=args.candidate_pool_size,
                             seed=seed,
                             distance_matrix=pool_distance_matrix,
+                            excluded_frac_coords=[
+                                item["frac_coords"]
+                                for item in selected_operation_interstitials
+                            ],
                         )
-                        removed_indices = []
                     else:
                         selected_interstitials = []
-                        removed_indices = choose_removal_sites(
+                    removed_indices = []
+                    if n_vacancy:
+                        removed_indices += choose_removal_sites(
+                            structure=supercell,
+                            element=args.operation_element,
+                            n_removals=n_vacancy,
+                            seed=seed,
+                            allowed_indices=host_substitution_indices,
+                        )
+                    if n_extra < 0:
+                        removed_indices += choose_removal_sites(
                             structure=supercell,
                             element=args.compensating_element,
                             n_removals=-n_extra,
-                            seed=seed,
-                            excluded_indices=substitution_indices,
+                            seed=seed + 211 if n_vacancy else seed,
+                            excluded_indices=substitution_indices + removed_indices,
                         )
             except Exception as exc:
                 # 单个构型失败不应中断整个搜索
@@ -1962,6 +2215,12 @@ def generate_candidates(
                 indices=substitution_indices,
                 new_element=args.dopant,
             )
+            if selected_operation_interstitials:
+                doped = add_interstitial_atoms(
+                    structure=doped,
+                    element=args.operation_element,
+                    selected_sites=selected_operation_interstitials,
+                )
             if selected_interstitials:
                 doped = add_interstitial_atoms(
                     structure=doped,
@@ -1970,6 +2229,9 @@ def generate_candidates(
                 )
             if removed_indices:
                 doped = remove_sites_by_index(doped, removed_indices)
+            mismatch = candidate_composition_error(doped, expected_counts)
+            if mismatch:
+                raise ValueError(f"生成候选组成不一致: {mismatch}")
 
             key = candidate_geometry_key(doped)
             if key in seen_keys:
@@ -1988,7 +2250,15 @@ def generate_candidates(
                     "structure": doped,
                     "substitution_indices": substitution_indices,
                     "interstitial_sites": selected_interstitials,
+                    "operation_interstitial_sites": selected_operation_interstitials,
                     "removed_indices": removed_indices,
+                    "removed_sites": [
+                        {"index": index, "element": str(supercell[index].specie)}
+                        for index in removed_indices
+                    ],
+                    "operation_kind": args.operation_kind,
+                    "operation_element": args.operation_element,
+                    "site_policy": args.site_policy,
                 }
             )
             accepted = True
@@ -2033,7 +2303,17 @@ def generate_candidates(
                     "file": item["file"],
                     "substitution_indices": item["substitution_indices"],
                     "interstitial_sites": item["interstitial_sites"],
+                    "operation_interstitial_sites": item.get(
+                        "operation_interstitial_sites", []
+                    ),
                     "removed_indices": item.get("removed_indices", []),
+                "removed_sites": item.get("removed_sites", [
+                    {"index": index, "element": str(supercell[index].specie)}
+                    for index in item.get("removed_indices", [])
+                ]),
+                    "operation_kind": item.get("operation_kind", "substitute"),
+                    "operation_element": item.get("operation_element"),
+                    "site_policy": item.get("site_policy", "auto"),
                 }
                 for item in records
             ],
@@ -2192,7 +2472,8 @@ def main(argv=None, *, switch_env=False):
     if args.n_candidates <= 0:
         raise ValueError("--n-candidates 必须为正整数")
 
-    validate_target_charge_neutrality(args.target_formula)
+    requested_target_formula = args.requested_target_formula or args.target_formula
+    validate_target_charge_neutrality(requested_target_formula)
 
     if not args.base_formula and not args.base_structure:
         parser.error(
@@ -2208,7 +2489,7 @@ def main(argv=None, *, switch_env=False):
     else:
         # 默认放在脚本同级目录的 output/ 下，按目标化学式分子目录
         # （例如 output/Li5.4PS4.4Cl1.6）。
-        output_dir = DEFAULT_OUTPUT_DIR / formula_dirname(args.target_formula)
+        output_dir = DEFAULT_OUTPUT_DIR / formula_dirname(requested_target_formula)
     args.output = str(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2239,19 +2520,41 @@ def main(argv=None, *, switch_env=False):
         args.base_formula = base_structure.composition.reduced_formula
         print(f"[BaseStru] 从 base 结构推断化学式: {args.base_formula}")
 
-    if args.host is None or args.dopant is None:
-        args.host, args.dopant = infer_substitution_elements(
-            args.base_formula,
-            args.target_formula,
-            compensating_element=args.compensating_element,
-            host=args.host,
-            dopant=args.dopant,
-        )
-        print(
-            f"[Substitution] 自动推断 host={args.host} "
-            f"dopant={args.dopant} "
-            f"compensating={args.compensating_element}"
-        )
+    if args.operation_kind == "substitute":
+        if args.operation_element is not None:
+            raise ValueError("substitute 不使用 --operation-element")
+        if args.host is None or args.dopant is None:
+            args.host, args.dopant = infer_substitution_elements(
+                args.base_formula,
+                args.target_formula,
+                compensating_element=args.compensating_element,
+                host=args.host,
+                dopant=args.dopant,
+            )
+            print(
+                f"[Substitution] 自动推断 host={args.host} "
+                f"dopant={args.dopant} "
+                f"compensating={args.compensating_element}"
+            )
+    else:
+        if args.operation_element is None:
+            raise ValueError(
+                "--operation-kind=vacancy/interstitial 必须同时指定 "
+                "--operation-element"
+            )
+        if args.operation_element == args.compensating_element:
+            raise ValueError(
+                "--operation-element 不得等于补偿元素；Li 由补偿通道自动增删"
+            )
+        if args.host is not None or args.dopant is not None:
+            raise ValueError("vacancy/interstitial 不接收 --host 或 --dopant")
+        if args.operation_kind == "interstitial" and (
+            args.host_wyckoff or args.host_site_filter != "all"
+        ):
+            raise ValueError("间隙操作不使用 host 位点筛选")
+        # Shared host-site helpers also support vacancy sublattice filters.
+        args.host = args.operation_element
+        args.dopant = None
 
     if args.host == args.dopant:
         raise ValueError(
@@ -2332,8 +2635,13 @@ def main(argv=None, *, switch_env=False):
     # （make_supercell(np.diag(scaling)) 的行列式即体积倍数），
     # 因此 max_multiplier = 预算 // 基胞原子数。该值同时充当
     # limit_denominator 的分母上限与 LCM 硬上限。
+    base_total = sum(formula_dict(args.base_formula).values())
+    target_total = sum(formula_dict(args.target_formula).values())
+    final_atoms_per_base_cell = max(
+        1, math.ceil(len(primitive) * target_total / base_total - 1e-9)
+    )
     max_multiplier = max(
-        1, args.max_supercell_atoms // max(len(primitive), 1)
+        1, args.max_supercell_atoms // final_atoms_per_base_cell
     )
     scaling_info = plan_scaling_for_target(
         structure=primitive,
@@ -2343,6 +2651,7 @@ def main(argv=None, *, switch_env=False):
         explicit=explicit_scaling,
         min_formula_units=args.min_formula_units,
         forced_multiplier=args.supercell_multiplier,
+        allow_approximation=args.allow_stoichiometry_approximation,
     )
 
     budget_limited = bool(scaling_info.get("budget_limited", False))
@@ -2412,11 +2721,9 @@ def main(argv=None, *, switch_env=False):
     )
 
     if len(supercell) > args.max_supercell_atoms:
-        print(
-            f"[Supercell] ⚠ 警告: 超胞 {len(supercell)} 原子 > "
-            f"--max-supercell-atoms {args.max_supercell_atoms}，"
-            "已超过原子预算，算力成本会显著上升；"
-            "如需自动避免超大胞，请不要指定 --scaling（用 auto）"
+        raise ValueError(
+            f"操作前基体超胞 {len(supercell)} 原子已超过预算 "
+            f"{args.max_supercell_atoms}；请提高 --max-supercell-atoms"
         )
 
     write_cif_atomic(
@@ -2439,13 +2746,22 @@ def main(argv=None, *, switch_env=False):
         multiplier=scaling_info["multiplier"],
         max_supercell_atoms=args.max_supercell_atoms,
         budget_limited=budget_limited,
+        operation_kind=args.operation_kind,
+        operation_element=args.operation_element,
     )
 
+    operation_description = (
+        f"host({args.host}) 移除 {numbers['host_remove_count']} 个，"
+        f"{args.dopant} 替换 {numbers['dopant_count']} 个"
+        if args.operation_kind == "substitute"
+        else (
+            f"{args.operation_kind}({args.operation_element}) "
+            f"{numbers['operation_count']} 个"
+        )
+    )
     print(
         f"\n[Stoichiometry] 超胞 f.u.={numbers['formula_units']} "
-        f"host({args.host}) 移除 {numbers['host_remove_count']} 个，"
-        f"{args.dopant} 替换 {numbers['dopant_count']} 个，"
-        f"补偿元素 {args.compensating_element} "
+        f"{operation_description}，补偿元素 {args.compensating_element} "
         f"{'插入' if numbers['extra_compensating_atoms'] >= 0 else '移除'} "
         f"{abs(numbers['extra_compensating_atoms'])} 个"
     )
@@ -2463,9 +2779,14 @@ def main(argv=None, *, switch_env=False):
             f"{row['actual_fraction']:>12.4f}"
             f"{row['deviation'] * 100:>9.2f}%"
         )
-    ratio = numbers["doping_ratio"]
+    ratio = numbers.get("doping_ratio", numbers.get("operation_ratio"))
+    ratio_label = (
+        f"取代比例 {args.host}->{args.dopant}"
+        if args.operation_kind == "substitute"
+        else f"{args.operation_kind} 比例 {args.operation_element}"
+    )
     print(
-        f"[Stoichiometry] 取代比例 {args.host}->{args.dopant}: "
+        f"[Stoichiometry] {ratio_label}: "
         f"目标 {ratio['requested'] * 100:.2f}% -> "
         f"实际 {ratio['actual'] * 100:.2f}%"
         f"（{ratio['deviation_percent']:+.2f}%）"
@@ -2480,16 +2801,41 @@ def main(argv=None, *, switch_env=False):
 
     numbers_summary = dict(numbers)
     numbers_summary.pop("deviation", None)
+    requested_deviation = None
+    if requested_target_formula != args.target_formula:
+        requested_deviation = composition_deviation(
+            args.base_formula, requested_target_formula,
+            numbers["achieved_counts"], numbers["formula_units"],
+        )
+        requested_max = requested_deviation["max_deviation"]
+        print(
+            f"[Stoichiometry] 相对用户请求目标 {requested_target_formula} 的"
+            f"原子分数最大偏差 {requested_max * 100:.3f}%"
+        )
+        if requested_max > args.stoichiometry_tolerance:
+            raise ValueError(
+                f"相对请求目标的组成偏差 {requested_max * 100:.3f}% 超过容差 "
+                f"{args.stoichiometry_tolerance * 100:.2f}%；请提高超胞预算"
+            )
+        numbers_summary["requested_target_counts"] = formula_dict(
+            requested_target_formula
+        )
+        numbers_summary["requested_max_deviation"] = requested_max
+        numbers_summary["requested_max_deviation_percent"] = requested_max * 100.0
     print("\n[Composition]")
     print(json.dumps(numbers_summary, indent=2, ensure_ascii=False))
 
-    n_dopant = numbers["dopant_count"]
+    n_dopant = numbers["dopant_count"] if args.operation_kind == "substitute" else 0
+    n_vacancy = (
+        numbers["operation_count"] if args.operation_kind == "vacancy" else 0
+    )
+    n_insert = (
+        numbers["operation_count"] if args.operation_kind == "interstitial" else 0
+    )
     n_extra = numbers["extra_compensating_atoms"]
 
-    if n_dopant <= 0:
-        raise ValueError(
-            "没有计算出正的掺杂数量"
-        )
+    if n_dopant + n_vacancy + n_insert <= 0:
+        raise ValueError("没有计算出正的取代、空位或间隙操作数量")
 
     # n_extra < 0 表示需要「移除」补偿元素（如掺 Cl 取代 S 时减少 Li），
     # 在 generate_candidates 里按 |n_extra| 个位点移除。
@@ -2503,24 +2849,41 @@ def main(argv=None, *, switch_env=False):
     # --------------------------------------------------------
 
     candidates = []
+    operation_candidates = []
+
+    if n_insert:
+        cutoff = interstitial_distance_for(args, args.operation_element)
+        operation_candidates = generate_random_interstitial_candidates(
+            structure=supercell,
+            n_samples=args.n_samples,
+            min_distance=cutoff,
+            seed=args.seed,
+        )
+        if len(operation_candidates) < n_insert:
+            raise RuntimeError(
+                f"{args.operation_element} 间隙位点不足，请调整 "
+                "--interstitial-min-distances 或增加 --n-samples"
+            )
+        if args.operation_element == "P" and "O" in formula_dict(args.target_formula):
+            print(
+                "[Site policy] ⚠ geometry-void 只保证几何与组成；P/O 目标"
+                "需要另行检查 P-O4 配位，不能据此认定结构化学合理"
+            )
 
     if n_extra > 0:
+        cutoff = interstitial_distance_for(args, args.compensating_element)
         candidates = generate_random_interstitial_candidates(
             structure=supercell,
             n_samples=args.n_samples,
-            min_distance=args.min_distance,
-            seed=args.seed,
+            min_distance=cutoff,
+            seed=args.seed + 101,
         )
-
         if len(candidates) < n_extra:
             raise RuntimeError(
-                "候选间隙位点数量不足，请降低 --min-distance "
-                "或增加 --n-samples"
+                "补偿元素间隙位点不足，请调整 --min-distance 或增加 --n-samples"
             )
-    else:
-        print(
-            "[Interstitial] 目标化学式不需要额外插入原子，跳过搜索"
-        )
+    elif not n_insert:
+        print("[Interstitial] 目标化学式不需要额外插入原子，跳过搜索")
 
     # --------------------------------------------------------
     # Step 7: 生成候选构型（落盘，支持断点续跑）
@@ -2553,6 +2916,16 @@ def main(argv=None, *, switch_env=False):
             f"但候选池只有 {args.candidate_pool_size} 个位点："
             "请提高 --candidate-pool-size，或减小 --scaling"
             "（超胞越大，需要插入的原子越多）"
+        )
+
+    operation_pool_distance_matrix = None
+    if operation_candidates:
+        operation_pool = (
+            operation_candidates[:args.candidate_pool_size]
+            if args.candidate_pool_size else list(operation_candidates)
+        )
+        operation_pool_distance_matrix = build_pool_distance_matrix(
+            supercell, operation_pool
         )
 
     # 可选的取代位点限制：
@@ -2685,6 +3058,11 @@ def main(argv=None, *, switch_env=False):
         pool_distance_matrix=pool_distance_matrix,
         host_substitution_indices=host_substitution_indices,
         priority_substitution_indices=priority_substitution_indices,
+        n_vacancy=n_vacancy,
+        n_insert=n_insert,
+        insertion_pool=operation_candidates,
+        insertion_pool_distance_matrix=operation_pool_distance_matrix,
+        expected_counts=numbers["achieved_counts"],
     )
 
     # 说明：筛选结果复用 ranking.csv 的 initial_energy_* 列；relaxed/ 继续保留。
@@ -2962,12 +3340,34 @@ def main(argv=None, *, switch_env=False):
             )
     temporary.replace(ranking_file)
 
+    coordination_required = (
+        args.operation_kind == "interstitial"
+        and args.operation_element == "P"
+        and "O" in formula_dict(args.target_formula)
+    )
+    coordination = p_o_coordination_report(best_structure) if coordination_required else None
+    if coordination is not None:
+        print(
+            "[Coordination] P-O4 check: "
+            f"passed={coordination['passed']}；该几何检查不等于化学验证"
+        )
+
     summary = {
         "base_source": base_source,
         "base_material_id": base_material_id,
         "base_structure_file": base_file,
         "base_formula": args.base_formula,
-        "target_formula": args.target_formula,
+        "target_formula": requested_target_formula,
+        "executed_target_formula": args.target_formula,
+        "requested_target_deviation": requested_deviation,
+        "operation_kind": args.operation_kind,
+        "operation_element": args.operation_element,
+        "site_policy": args.site_policy,
+        "coordination_validation_required": coordination_required,
+        "po4_coordination": coordination,
+        "coordination_validated": (
+            bool(coordination["passed"]) if coordination_required else None
+        ),
         "scaling": scaling,
         "candidate_fingerprint": candidate_fingerprint,
         "ml_fingerprint": ml_fp,

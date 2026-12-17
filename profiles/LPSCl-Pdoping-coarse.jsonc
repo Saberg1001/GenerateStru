@@ -1,0 +1,27 @@
+{
+  "input": "formula/LPSCl-Pdoping-coarse.tsv",
+  "tasks": null,
+  "output_root": "output/LPSCl-Pdoping-coarse",
+  "log": null,
+  "defaults": {
+    "n_candidates": 100,          // 粗扫：每个成分做单点筛选的候选数
+    "n_relax": 3,                 // 粗扫：取筛选前 3 名做弛豫
+    "fmax": 0.05,                 // 收敛力阈值，eV/Å
+    "relax_steps": 10000,         // 安全上限；实际以 fmax 收敛为准，未收敛才会跑满
+    "relax_timeout": 0,           // 0 = 单结构弛豫不设墙钟时间上限
+    "relax_cell": true,           // 同时优化晶胞与原子位置
+    "relax_optimizer": "FIRE",
+    "mlip": "mattersim",
+    "model": "default",
+    "device": "auto",
+    "substitution_sampler": "random",
+    "max_supercell_atoms": 2000,
+    "min_formula_units": 20,      // 统一到 20 f.u.（约 254 原子），使 x=0.15/0.25 精确整数化
+    "allow_stoichiometry_approximation": false,  // 禁止近似，组成必须精确
+    "screen_batch_size": 8,
+    "relax_natoms_per_batch": 256,
+    "relax_chunk_size": 1,        // 254 原子逐个弛豫，避免内存峰值
+    "seed": 1234
+  },
+  "properties_only": false
+}
